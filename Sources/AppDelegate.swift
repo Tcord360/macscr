@@ -44,8 +44,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             CGRequestScreenCaptureAccess()
         }
 
-        // Opening the app yourself shows Settings; starting at login stays quiet.
-        if !launchedAsLoginItem() {
+        if CommandLine.arguments.contains("--updated") {
+            // Just restarted after an update.
+            NSApp.activate()
+            let alert = NSAlert()
+            alert.messageText = "macscr was updated"
+            alert.informativeText = "You're now on \(Updater.shared.displayVersion). Your settings were kept."
+            alert.runModal()
+        } else if !launchedAsLoginItem() {
+            // Opening the app yourself shows Settings; starting at login stays quiet.
             openSettings()
         }
     }
@@ -130,6 +137,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settingsItem.target = self
         menu.addItem(settingsItem)
 
+        let updateItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+        updateItem.target = self
+        updateItem.toolTip = "Installed: \(Updater.shared.displayVersion)"
+        menu.addItem(updateItem)
+
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit macscr", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
 
@@ -154,6 +166,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleEnabled() {
         Settings.enabled.toggle()
+    }
+
+    @objc private func checkForUpdates() {
+        Updater.shared.checkForUpdates()
     }
 
     @objc private func openSettings() {

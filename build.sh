@@ -17,7 +17,11 @@ done
 lipo -create build/obj/macscr-arm64 build/obj/macscr-x86_64 -output "$APP/Contents/MacOS/macscr"
 
 cp Info.plist "$APP/Contents/Info.plist"
-codesign --force --sign - --identifier com.tcord360.macscr "$APP"
+# Build number (used by the updater). CI sets it to the run number.
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER:-0}" "$APP/Contents/Info.plist"
+
+# SIGN_IDENTITY: a code-signing certificate name, or "-" for ad-hoc signing.
+codesign --force --sign "${SIGN_IDENTITY:--}" --identifier com.tcord360.macscr "$APP"
 codesign --verify --verbose "$APP"
 
 # Zip of the .app

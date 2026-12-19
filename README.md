@@ -15,6 +15,7 @@ A small menu-bar screenshot tool for macOS 14 (Sonoma) or later.
 - **Launch at Login** – start macscr when you log in
 - **Enabled** – turn the capture shortcut on or off
 - **Settings…** – open the settings window
+- **Check for Updates…** – looks for a newer GitHub release, installs it and restarts; your settings are kept
 
 Opening the app yourself (Finder, Spotlight, Launchpad) also opens Settings, which is
 how you get back in if you hide the menu bar icon.
@@ -29,7 +30,7 @@ how you get back in if you hide the menu bar icon.
 ## Install
 
 Download `macscr-app.zip` or `macscr.dmg` from the latest
-[Actions run](../../actions), move **macscr.app** to Applications, then:
+[release](../../releases/latest), move **macscr.app** to Applications, then:
 
 1. The app isn't notarized, so the first time macOS blocks it. Go to
    System Settings → Privacy & Security and click **Open Anyway**

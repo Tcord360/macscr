@@ -11,18 +11,61 @@ permissions:
 jobs:
   build:
     runs-on: macos-15
+    env:
+      BUILD_NUMBER: ${{ github.run_number }}
     steps:
       - uses: actions/checkout@v4
+
+      # Optional: sign with a stable certificate so macOS keeps the Screen Recording
+      # permission across updates. Without these secrets the app is signed ad hoc.
+      - name: Import signing certificate
+        env:
+          CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          if [ -z "$CERT_P12" ]; then
+            echo "No signing certificate configured; using ad-hoc signing."
+            exit 0
+          fi
+          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
+          KC_PASS=$(openssl rand -hex 16)
+          echo "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KC_PASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KC_PASS" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          security find-certificate -c "macscr Self-Signed" -p "$KEYCHAIN" > "$RUNNER_TEMP/cert.pem"
+          sudo security add-trusted-cert -d -r trustAsRoot -p codeSign -k /Library/Keychains/System.keychain "$RUNNER_TEMP/cert.pem" || true
+          security find-identity -p codesigning "$KEYCHAIN"
+          echo "SIGN_IDENTITY=macscr Self-Signed" >> "$GITHUB_ENV"
+
       - name: Build
         run: ./build.sh
+
       - name: Collect zip and dmg
         run: |
           mkdir -p dist
           cp build/macscr-app.zip build/macscr.dmg dist/
+          codesign -dv build/macscr.app 2>&1 | grep -E "Authority|Signature" || true
+
       - uses: actions/upload-artifact@v4
         with:
           name: macscr
           path: dist/
+
+      - name: Publish GitHub release (used by Check for Updates)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Info.plist)
+          gh release create "build-$BUILD_NUMBER" dist/macscr-app.zip dist/macscr.dmg \
+            --repo "${{ github.repository }}" \
+            --title "macscr $VERSION (build $BUILD_NUMBER)" \
+            --notes "Automatic build of ${GITHUB_SHA::7}." \
+            --latest
+
       - name: Publish to the builds branch
         run: |
           SHA=$(git rev-parse --short HEAD)
@@ -30,7 +73,7 @@ jobs:
           git init -q -b builds
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          printf '# macscr builds\n\nBuilt from %s. Download macscr-app.zip or macscr.dmg.\n' "$SHA" > README.md
+          printf '# macscr builds\n\nBuilt from %s (build %s). Download macscr-app.zip or macscr.dmg.\n' "$SHA" "$BUILD_NUMBER" > README.md
           git add -A
-          git commit -qm "Build of $SHA"
+          git commit -qm "Build $BUILD_NUMBER of $SHA"
           git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" builds
