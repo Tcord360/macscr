@@ -242,10 +242,27 @@ final class CaptureController {
 
     // MARK: Pointer handling
 
+    /// Where the hidden real pointer is parked (global CG coordinates, origin top-left).
+    private var pointerAnchor: CGPoint = .zero
+
     private func detachCursor() {
         BackgroundCursor.hide()
+        // Works only while macscr is the active app (it isn't, on purpose), so the pointer
+        // is also parked in the middle of the screen and put back after every movement.
         CGAssociateMouseAndMouseCursorPosition(0)
+        CGEventSource(stateID: .combinedSessionState)?.localEventsSuppressionInterval = 0
+        let f = displays[currentIndex(for: cursor)].frame
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+        pointerAnchor = CGPoint(x: f.midX.rounded(), y: (primaryHeight - f.midY).rounded())
+        CGWarpMouseCursorPosition(pointerAnchor)
         cursorDetached = true
+    }
+
+    /// Puts the hidden real pointer back at its parking spot. Between two mouse events it
+    /// can only move a short way, so it can never reach a screen corner (no hot corners).
+    private func parkPointer() {
+        guard cursorDetached else { return }
+        CGWarpMouseCursorPosition(pointerAnchor)
     }
 
     private func reattachCursor() {
@@ -322,6 +339,7 @@ final class CaptureController {
     }
 
     private func move(by event: NSEvent) {
+        parkPointer()
         // deltaY is positive when moving down; Cocoa's y axis points up.
         var p = NSPoint(x: cursor.x + event.deltaX, y: cursor.y - event.deltaY)
 
@@ -355,6 +373,7 @@ final class CaptureController {
     }
 
     private func mouseDown(_ event: NSEvent) {
+        parkPointer()
         // A second click arrived: this isn't a "tap to close".
         pendingExit?.cancel()
         pendingExit = nil
