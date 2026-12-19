@@ -147,6 +147,7 @@ final class CaptureController {
         do {
             shots = try await Self.captureAllScreens()
         } catch {
+            LensBrowser.discardPrewarmed()
             showPermissionAlert()
             onFinish?()
             return
