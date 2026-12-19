@@ -1,0 +1,44 @@
+# macscr
+
+A small menu-bar screenshot tool for macOS 14 (Sonoma) or later.
+
+- Press **⇧⌘S** (default): every screen freezes and dims; drag a box to capture it.
+- **Insta Snap** (on by default): the shot is taken the moment you let go of the trackpad.
+  Turn it off to adjust the box first (drag inside to move it), then press the
+  confirm key (default **↩**) to save/copy.
+- **Esc** cancels.
+
+## Menu bar icon
+
+- **Launch at Login** – start macscr when you log in
+- **Enabled** – turn the capture shortcut on or off
+- **Settings…** – open the settings window
+
+Opening the app yourself (Finder, Spotlight, Launchpad) also opens Settings, which is
+how you get back in if you hide the menu bar icon.
+
+## Settings
+
+- Enabled, Launch at login, Show menu bar icon
+- Capture shortcut (click the button, press new keys)
+- Insta Snap on/off and the confirm key
+- Copy to clipboard (on by default) and Save to folder with a folder picker
+
+## Install
+
+Download `macscr-app.zip` or `macscr.dmg` from the latest
+[Actions run](../../actions), move **macscr.app** to Applications, then:
+
+1. The app isn't notarized, so the first time macOS blocks it. Go to
+   System Settings → Privacy & Security and click **Open Anyway**
+   (or run `xattr -dr com.apple.quarantine /Applications/macscr.app`).
+2. Allow **Screen Recording** when asked (System Settings → Privacy & Security →
+   Screen & System Audio Recording), then quit and reopen macscr.
+
+## Build yourself
+
+```bash
+./build.sh   # outputs build/macscr.app, build/macscr-app.zip, build/macscr.dmg
+```
+
+Every push to `main` is also built by GitHub Actions on a macOS runner.
