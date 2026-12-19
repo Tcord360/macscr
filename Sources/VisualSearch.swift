@@ -140,32 +140,61 @@ final class LookUpPanel: NSObject, NSWindowDelegate {
         window.level = .floating
         window.delegate = self
 
-        let content = NSView(frame: NSRect(origin: .zero, size: window.contentRect(forFrameRect: window.frame).size))
-        window.contentView = content
+        guard let content = window.contentView else { return }
 
-        imageView.frame = NSRect(x: 0, y: barHeight, width: content.bounds.width, height: content.bounds.height - barHeight)
-        imageView.autoresizingMask = [.width, .height]
         imageView.imageScaling = .scaleProportionallyUpOrDown
         imageView.image = NSImage(cgImage: image, size: NSSize(width: CGFloat(image.width) / scale,
                                                                height: CGFloat(image.height) / scale))
-        content.addSubview(imageView)
-
-        overlay.frame = imageView.frame
-        overlay.autoresizingMask = [.width, .height]
+        // Never let the picture's own size stretch the window: it scales to fit instead.
+        for axis in [NSLayoutConstraint.Orientation.horizontal, .vertical] {
+            imageView.setContentCompressionResistancePriority(.defaultLow, for: axis)
+            imageView.setContentHuggingPriority(.defaultLow, for: axis)
+        }
         overlay.trackingImageView = imageView
-        content.addSubview(overlay)
 
-        status.textColor = .secondaryLabelColor
         status.lineBreakMode = .byTruncatingTail
-        status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        status.maximumNumberOfLines = 1
+        status.cell?.truncatesLastVisibleLine = true
+        status.textColor = .secondaryLabelColor
+        status.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        status.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        status.setContentHuggingPriority(.init(1), for: .horizontal)
+
         let copyButton = NSButton(title: "Copy", target: self, action: #selector(copyImage))
         let lensButton = NSButton(title: "Google Lens", target: self, action: #selector(openInLens))
-        let bar = NSStackView(views: [status, copyButton, lensButton])
-        bar.spacing = 8
-        bar.setHuggingPriority(.defaultLow, for: .horizontal)
-        bar.frame = NSRect(x: 12, y: 8, width: content.bounds.width - 24, height: 30)
-        bar.autoresizingMask = [.width, .maxYMargin]
-        content.addSubview(bar)
+        for b in [copyButton, lensButton] {
+            b.bezelStyle = .rounded
+            b.setContentCompressionResistancePriority(.required, for: .horizontal)
+            b.setContentHuggingPriority(.required, for: .horizontal)
+        }
+
+        for v in [imageView, overlay, status, copyButton, lensButton] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(v)
+        }
+
+        NSLayoutConstraint.activate([
+            imageView.topAnchor.constraint(equalTo: content.topAnchor),
+            imageView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            imageView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            imageView.bottomAnchor.constraint(equalTo: copyButton.topAnchor, constant: -10),
+
+            overlay.topAnchor.constraint(equalTo: imageView.topAnchor),
+            overlay.bottomAnchor.constraint(equalTo: imageView.bottomAnchor),
+            overlay.leadingAnchor.constraint(equalTo: imageView.leadingAnchor),
+            overlay.trailingAnchor.constraint(equalTo: imageView.trailingAnchor),
+
+            lensButton.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+            lensButton.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -10),
+            copyButton.trailingAnchor.constraint(equalTo: lensButton.leadingAnchor, constant: -6),
+            copyButton.centerYAnchor.constraint(equalTo: lensButton.centerYAnchor),
+
+            status.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14),
+            status.trailingAnchor.constraint(lessThanOrEqualTo: copyButton.leadingAnchor, constant: -10),
+            status.centerYAnchor.constraint(equalTo: lensButton.centerYAnchor),
+        ])
+        window.setContentSize(NSSize(width: size.width, height: size.height + barHeight))
+        window.minSize = NSSize(width: 420, height: 240)
     }
 
     private func present() {
@@ -187,6 +216,7 @@ final class LookUpPanel: NSObject, NSWindowDelegate {
                 let analysis = try await analyzer.analyze(image, orientation: .up, configuration: config)
                 overlay.analysis = analysis
                 overlay.preferredInteractionTypes = .automatic
+                defer { self.status.toolTip = self.status.stringValue }
                 if analysis.hasResults(for: .visualLookUp) {
                     status.stringValue = "Click the highlighted subject or ⓘ to look it up. Select text to copy or translate."
                 } else if analysis.hasResults(for: .text) {
