@@ -84,7 +84,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let modeControl = NSSegmentedControl(labels: ["Rectangle", "Freeform"],
                                                  trackingMode: .selectOne, target: nil, action: nil)
     private let modeHelp = NSTextField(labelWithString: "")
-    private let effectsBox = NSButton(checkboxWithTitle: "Glass selection and glowing edges", target: nil, action: nil)
     private let searchControl = NSSegmentedControl(labels: ["Google Lens", "Siri (Visual Look Up)"],
                                                    trackingMode: .selectOne, target: nil, action: nil)
     private let searchHelp = NSTextField(wrappingLabelWithString: "")
@@ -133,8 +132,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
         for (box, sel) in [(enabledBox, #selector(toggleEnabled)), (loginBox, #selector(toggleLogin)),
                            (iconBox, #selector(toggleIcon)), (instaBox, #selector(toggleInsta)),
-                           (copyBox, #selector(toggleCopy)), (saveBox, #selector(toggleSave)),
-                           (effectsBox, #selector(toggleEffects))] {
+                           (copyBox, #selector(toggleCopy)), (saveBox, #selector(toggleSave))] {
             box.target = self
             box.action = sel
         }
@@ -175,7 +173,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             [label("Shortcut"), row([shortcutRecorder, shortcutReset])],      // 3
             [label("Selection"), modeControl],                                // 4
             [empty, modeHelp],                                                // 5
-            [empty, effectsBox],                                              // 6
             [label("Capture"), instaBox],                                     // 7
             [empty, row([confirmRecorder, confirmReset])],                    // 8
             [empty, confirmHelp],                                             // 9
@@ -190,7 +187,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         grid.yPlacement = .center
         grid.rowSpacing = 8
         grid.columnSpacing = 12
-        for i in [3, 4, 7, 10, 12, 15] { grid.row(at: i).topPadding = 14 }
+        for i in [3, 4, 6, 9, 11, 14] { grid.row(at: i).topPadding = 14 }
         grid.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(grid)
 
@@ -224,8 +221,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         modeHelp.stringValue = freeform
             ? "Draw any shape; when you let go the ends are joined. The outside is transparent."
             : "Drag a rectangle."
-
-        effectsBox.state = Settings.overlayEffects ? .on : .off
 
         let lens = Settings.searchProvider == .googleLens
         searchControl.selectedSegment = lens ? 0 : 1
@@ -263,8 +258,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     @objc private func toggleLogin() { LoginItem.set(loginBox.state == .on) }
     @objc private func toggleIcon() { Settings.showMenuBarIcon = (iconBox.state == .on) }
     @objc private func toggleInsta() { Settings.instaSnap = (instaBox.state == .on) }
-    @objc private func toggleEffects() { Settings.overlayEffects = (effectsBox.state == .on) }
-
     @objc private func modeChanged() {
         Settings.selectionMode = modeControl.selectedSegment == 1 ? .freeform : .rectangle
     }

@@ -96,7 +96,6 @@ enum Settings {
             "copyToClipboard": true,
             "saveToFolder": false,
             "showMenuBarIcon": true,
-            "overlayEffects": true,
         ])
     }
 
@@ -165,12 +164,6 @@ enum Settings {
     static var searchProvider: SearchProvider {
         get { SearchProvider(rawValue: defaults.string(forKey: "searchProvider") ?? "") ?? .googleLens }
         set { defaults.set(newValue.rawValue, forKey: "searchProvider"); notify() }
-    }
-
-    /// Glass selection, rainbow edge glow and reveal animation.
-    static var overlayEffects: Bool {
-        get { defaults.bool(forKey: "overlayEffects") }
-        set { setBool(newValue, forKey: "overlayEffects") }
     }
 
     static var saveFolder: URL {

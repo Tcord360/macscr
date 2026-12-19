@@ -1,6 +1,5 @@
 import Cocoa
 import QuartzCore
-import CoreImage
 import ScreenCaptureKit
 
 extension NSScreen {
@@ -111,8 +110,6 @@ final class CaptureController {
     private var searchArmed = false                              // ⌘ was held during this selection
 
     private var instaSnap = true
-    private var effects = true
-    private var committing = false
     private var freeform = false
     private var searchProvider = SearchProvider.googleLens
     private var confirmKey = Shortcut.defaultConfirm
@@ -162,7 +159,6 @@ final class CaptureController {
         }
 
         instaSnap = Settings.instaSnap
-        effects = Settings.overlayEffects
         freeform = Settings.selectionMode == .freeform
         searchProvider = Settings.searchProvider
         confirmKey = Settings.confirmKey
@@ -184,7 +180,7 @@ final class CaptureController {
             window.acceptsMouseMovedEvents = true
 
             let view = OverlayView(frame: NSRect(origin: .zero, size: screen.frame.size),
-                                   image: image, scale: screen.backingScaleFactor, effects: effects)
+                                   image: image, scale: screen.backingScaleFactor)
             window.contentView = view
             window.orderFrontRegardless()
             displays.append(Display(frame: screen.frame, scale: screen.backingScaleFactor,
@@ -207,21 +203,6 @@ final class CaptureController {
         detachCursor()
         render()
         displays.forEach { $0.view.playIntro() }
-        if effects { Haptics.ripple() }
-
-        // Frosted copies of each screen for the glass selection (made in the background).
-        if effects {
-            for d in displays {
-                let image = d.image
-                weak var view = d.view
-                DispatchQueue.global(qos: .userInitiated).async {
-                    let blurred = GlassBlur.make(from: image)
-                    DispatchQueue.main.async {
-                        MainActor.assumeIsolated { view?.setBlurredImage(blurred) }
-                    }
-                }
-            }
-        }
     }
 
     private func finish(with image: CGImage?, scale: CGFloat, search: Bool) {
@@ -311,7 +292,7 @@ final class CaptureController {
     // MARK: Events
 
     private func handle(_ event: NSEvent) {
-        guard !finished, !committing else { return }
+        guard !finished else { return }
         switch event.type {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged:
             move(by: event)
@@ -450,19 +431,7 @@ final class CaptureController {
         let d = displays[sel.index]
         let local = sel.shape.offsetBy(dx: -d.frame.minX, dy: -d.frame.minY)
         let search = searchArmed
-        let cropped = Self.crop(d.image, frameSize: d.frame.size, shape: local)
-        guard effects else {
-            finish(with: cropped, scale: d.scale, search: search)
-            return
-        }
-        // Let the glass flatten first, then take the shot (the image is already frozen).
-        Haptics.tap()
-        committing = true
-        render()
-        d.view.playReveal(duration: 0.3)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak self] in
-            MainActor.assumeIsolated { self?.finish(with: cropped, scale: d.scale, search: search) }
-        }
+        finish(with: Self.crop(d.image, frameSize: d.frame.size, shape: local), scale: d.scale, search: search)
     }
 
     /// Crops the frozen screen to the selection. Freeform selections become a PNG
@@ -539,9 +508,8 @@ final class CaptureController {
             if let sel = selection, sel.index == i {
                 local = sel.shape.offsetBy(dx: -origin.x, dy: -origin.y)
             }
-            d.view.update(cursor: committing ? nil : localCursor, selection: local, drawing: drawingLasso,
-                          glassActive: dragging || committing, searching: searching,
-                          hint: (i == cursorIndex && !committing) ? hint : nil)
+            d.view.update(cursor: localCursor, selection: local, drawing: drawingLasso,
+                          searching: searching, hint: i == cursorIndex ? hint : nil)
         }
     }
 
@@ -575,7 +543,7 @@ final class OverlayWindow: NSWindow {
     override var canBecomeMain: Bool { true }
 }
 
-/// Rounded translucent label with white text.
+/// Rounded dark label with white text.
 final class PillLayer: CALayer {
     private let text = CATextLayer()
     private let fontSize: CGFloat
@@ -583,10 +551,8 @@ final class PillLayer: CALayer {
     init(fontSize: CGFloat, scale: CGFloat) {
         self.fontSize = fontSize
         super.init()
-        backgroundColor = NSColor.black.withAlphaComponent(0.55).cgColor
-        borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
-        borderWidth = 0.5
-        cornerRadius = 9
+        backgroundColor = NSColor.black.withAlphaComponent(0.75).cgColor
+        cornerRadius = 6
         contentsScale = scale
         text.contentsScale = scale
         text.alignmentMode = .center
@@ -608,7 +574,7 @@ final class PillLayer: CALayer {
             .font: font, .foregroundColor: NSColor.white,
         ])
         let size = attr.size()
-        let padX = fontSize * 0.8, padY = fontSize * 0.4
+        let padX = fontSize * 0.7, padY = fontSize * 0.35
         let pill = CGSize(width: ceil(size.width + 2 * padX), height: ceil(size.height + 2 * padY))
         text.string = attr
         text.frame = CGRect(x: padX, y: padY, width: ceil(size.width), height: ceil(size.height))
@@ -618,192 +584,27 @@ final class PillLayer: CALayer {
     }
 }
 
-/// Softly blurred copy of a screen for the background. Made off the main thread.
-enum GlassBlur {
-    static let context = CIContext(options: [.cacheIntermediates: false])
-
-    static func make(from image: CGImage) -> CGImage? {
-        let source = CIImage(cgImage: image)
-        let small = source.transformed(by: CGAffineTransform(scaleX: 0.25, y: 0.25))
-        let blurred = small.clampedToExtent()
-            .applyingGaussianBlur(sigma: 2.5)
-            .cropped(to: small.extent)
-        return context.createCGImage(blurred, from: small.extent)
-    }
-}
-
-/// Liquid-glass lens: the inside stays sharp and undistorted, while a band along
-/// the edges squeezes and bends the content toward the border, like light
-/// refracting through a thick rounded glass edge. Built from a grid of layers,
-/// each showing a stretched slice of the screen (GPU only, no re-rendering).
-final class GlassLensLayer: CALayer {
-    private let bands = 7
-    private var cells: [CALayer] = []
-    private var inners: [CALayer] = []
-    private var imageSize: CGSize = .zero
-
-    init(image: CGImage, size: CGSize, scale: CGFloat) {
-        super.init()
-        imageSize = size
-        let count = (2 * bands + 1) * (2 * bands + 1)
-        for _ in 0..<count {
-            let cell = CALayer()
-            cell.masksToBounds = true
-            let inner = CALayer()
-            inner.contents = image
-            inner.contentsGravity = .resize
-            inner.contentsScale = scale
-            cell.addSublayer(inner)
-            addSublayer(cell)
-            cells.append(cell)
-            inners.append(inner)
-        }
-    }
-
-    override init(layer: Any) {
-        super.init(layer: layer)
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
-
-    private struct Segment { var d0, d1, s0, s1: CGFloat }
-
-    /// Edge band width for a selection.
-    static func edgeWidth(for rect: CGRect) -> CGFloat {
-        min(30, rect.width * 0.22, rect.height * 0.22)
-    }
-
-    /// One axis: destination slices and the source slices shown in them.
-    private func axis(_ lo: CGFloat, _ hi: CGFloat, edge e: CGFloat, strength: CGFloat) -> [Segment] {
-        let pull = 1.1 * strength
-        // Source position for a point d (0 = edge, e = inner end of the band). At the edge,
-        // content from just outside the selection is pulled in and squeezed.
-        func source(_ d: CGFloat) -> CGFloat { d - pull * e * pow(1 - d / e, 2) }
-        // Thinner slices near the edge, where the bending is strongest.
-        func cut(_ i: Int) -> CGFloat { e * pow(CGFloat(i) / CGFloat(bands), 1.6) }
-
-        var segs: [Segment] = []
-        for i in 0..<bands {
-            let a = cut(i), b = cut(i + 1)
-            segs.append(Segment(d0: lo + a, d1: lo + b, s0: lo + source(a), s1: lo + source(b)))
-        }
-        segs.append(Segment(d0: lo + e, d1: hi - e, s0: lo + e, s1: hi - e))
-        for i in (0..<bands).reversed() {
-            let a = cut(i + 1), b = cut(i)
-            segs.append(Segment(d0: hi - a, d1: hi - b, s0: hi - source(a), s1: hi - source(b)))
-        }
-        return segs
-    }
-
-    /// Lays the lens out over `rect` (view coordinates). strength 0 = flat (no bending).
-    func layout(rect: CGRect?, strength: CGFloat) {
-        guard let rect, strength > 0.001 else {
-            cells.forEach { $0.isHidden = true }
-            return
-        }
-        let e = Self.edgeWidth(for: rect)
-        guard e >= 2 else {
-            cells.forEach { $0.isHidden = true }
-            return
-        }
-        let xs = axis(rect.minX, rect.maxX, edge: e, strength: strength)
-        let ys = axis(rect.minY, rect.maxY, edge: e, strength: strength)
-
-        var k = 0
-        for (yi, y) in ys.enumerated() {
-            for (xi, x) in xs.enumerated() {
-                let cell = cells[k], inner = inners[k]
-                k += 1
-                // The middle is plain, undistorted screen: nothing to draw there.
-                if xi == bands && yi == bands { cell.isHidden = true; continue }
-                let d = CGRect(x: x.d0, y: y.d0, width: x.d1 - x.d0, height: y.d1 - y.d0)
-                let src = CGRect(x: x.s0, y: y.s0, width: x.s1 - x.s0, height: y.s1 - y.s0)
-                guard d.width > 0.01, d.height > 0.01, src.width > 0.01, src.height > 0.01 else {
-                    cell.isHidden = true
-                    continue
-                }
-                cell.isHidden = false
-                let frame = d.insetBy(dx: -0.35, dy: -0.35)     // tiny overlap hides seams
-                cell.frame = frame
-                let sx = d.width / src.width, sy = d.height / src.height
-                inner.frame = CGRect(x: d.minX - src.minX * sx - frame.minX,
-                                     y: d.minY - src.minY * sy - frame.minY,
-                                     width: imageSize.width * sx,
-                                     height: imageSize.height * sy)
-            }
-        }
-    }
-}
-
-/// Shows the frozen screen (dimmed and slightly blurred outside the selection),
-/// the selection as liquid glass (or a plain outline when effects are off) and
-/// macscr's own crosshair pointer.
+/// Shows the frozen screen, dimmed, with the selection at full brightness
+/// (rounded corners, thin white outline) and the system crosshair pointer.
 final class OverlayView: NSView {
-    static let intelligenceColors: [CGColor] = [
-        NSColor(srgbRed: 0.74, green: 0.51, blue: 0.95, alpha: 1).cgColor,   // purple
-        NSColor(srgbRed: 0.96, green: 0.73, blue: 0.92, alpha: 1).cgColor,   // pink
-        NSColor(srgbRed: 0.55, green: 0.62, blue: 1.00, alpha: 1).cgColor,   // blue
-        NSColor(srgbRed: 1.00, green: 0.40, blue: 0.47, alpha: 1).cgColor,   // coral
-        NSColor(srgbRed: 1.00, green: 0.73, blue: 0.44, alpha: 1).cgColor,   // orange
-        NSColor(srgbRed: 0.78, green: 0.53, blue: 1.00, alpha: 1).cgColor,   // violet
-        NSColor(srgbRed: 0.74, green: 0.51, blue: 0.95, alpha: 1).cgColor,   // purple again (seamless)
-    ]
-
     private let scale: CGFloat
-    private let effects: Bool
-
-    private let bgBlurLayer = CALayer()
-    private let bgBlurMask = CAShapeLayer()
     private let dimLayer = CAShapeLayer()
-    private let borderLayer = CAShapeLayer()          // plain style
-    private let crossShadow = CAShapeLayer()
-    private let cross = CAShapeLayer()
+    private let borderLayer = CAShapeLayer()
+    private let cursorLayer = CALayer()
+    private let cursorHotSpot: NSPoint
+    private let cursorSize: NSSize
     private let sizeLabel: PillLayer
     private let hintLabel: PillLayer
 
-    // Liquid glass selection
-    private let shadowLayer = CALayer()
-    private let shadowMask = CAShapeLayer()
-    private let glassGroup = CALayer()
-    private let glassMask = CAShapeLayer()
-    private let lens: GlassLensLayer?
-    private let edgeLight = CAShapeLayer()
-    private let fringeWarm = CAShapeLayer()
-    private let fringeCool = CAShapeLayer()
-    private let rimLayer = CAGradientLayer()
-    private let rimMask = CAShapeLayer()
-
-    // Apple Intelligence style edge glow
-    private let bezelOuter = CALayer()              // masked by the bottom-to-top reveal
-    private let bezelReveal = CAGradientLayer()
-    private let bezelContainer = CALayer()          // the colours, masked by the edge band
-    private let bezelGradient = CAGradientLayer()
-    private let bezelSheen = CAGradientLayer()      // bright wave running around the edge
-    private let bezelMask = CALayer()
-    private let bandSharp = CAShapeLayer()
-    private let bandSoft = CAShapeLayer()
-
-    // Glass ripple that sweeps up the screen when the overlay opens
-    private let rippleGroup = CALayer()
-    private let rippleMask = CAGradientLayer()
-    private let rippleShine = CAGradientLayer()
-    private var rippleStrips: [(cell: CALayer, inner: CALayer)] = []
-    private var rippleTimer: Timer?
-
-    private var lensRect: CGRect?
-    private var lensStrength: CGFloat = 1
-    private var lensTarget: CGFloat = 1
-    private var lensTimer: Timer?
-    private var searchingState = false
-    private var rimSearching = false
-    private var revealing = false
-
-    init(frame: NSRect, image: CGImage, scale: CGFloat, effects: Bool) {
+    init(frame: NSRect, image: CGImage, scale: CGFloat) {
         self.scale = scale
-        self.effects = effects
         sizeLabel = PillLayer(fontSize: 11, scale: scale)
         hintLabel = PillLayer(fontSize: 13, scale: scale)
-        lens = effects ? GlassLensLayer(image: image, size: frame.size, scale: scale) : nil
+
+        // macOS's own crosshair pointer, drawn where the (detached) pointer is.
+        let crosshair = NSCursor.crosshair
+        cursorHotSpot = crosshair.hotSpot
+        cursorSize = crosshair.image.size
         super.init(frame: frame)
 
         let root = CALayer()
@@ -813,47 +614,29 @@ final class OverlayView: NSView {
         layer = root
         wantsLayer = true
 
-        if effects {
-            // Slightly blurred background outside the selection.
-            bgBlurLayer.frame = bounds
-            bgBlurLayer.contentsGravity = .resize
-            bgBlurMask.frame = bounds
-            bgBlurMask.fillRule = .evenOdd
-            bgBlurLayer.mask = bgBlurMask
-            root.addSublayer(bgBlurLayer)
-        }
-
-        if effects {
-            setUpRipple(in: root, image: image)
-        }
-
         dimLayer.frame = bounds
         dimLayer.fillRule = .evenOdd
         dimLayer.fillColor = NSColor.black.withAlphaComponent(0.45).cgColor
         root.addSublayer(dimLayer)
 
-        if effects {
-            setUpBezel(in: root)
-            setUpGlass(in: root)
-        }
-
+        borderLayer.frame = bounds
         borderLayer.fillColor = nil
-        borderLayer.strokeColor = NSColor.white.cgColor
+        borderLayer.strokeColor = NSColor.white.withAlphaComponent(0.9).cgColor
         borderLayer.lineWidth = 1
         borderLayer.lineJoin = .round
-        crossShadow.fillColor = nil
-        crossShadow.strokeColor = NSColor.black.withAlphaComponent(0.7).cgColor
-        crossShadow.lineWidth = 3
-        cross.fillColor = nil
-        cross.strokeColor = NSColor.white.cgColor
-        cross.lineWidth = 1
-        for l in [borderLayer, crossShadow, cross] as [CAShapeLayer] {
-            l.frame = bounds
-            l.contentsScale = scale
-            root.addSublayer(l)
-        }
+        borderLayer.contentsScale = scale
+        root.addSublayer(borderLayer)
+
         root.addSublayer(sizeLabel)
         root.addSublayer(hintLabel)
+
+        let contentsScale = crosshair.image.recommendedLayerContentsScale(scale)
+        cursorLayer.contents = crosshair.image.layerContents(forContentsScale: contentsScale)
+        cursorLayer.contentsScale = contentsScale
+        cursorLayer.bounds = CGRect(origin: .zero, size: cursorSize)
+        cursorLayer.anchorPoint = .zero
+        cursorLayer.isHidden = true
+        root.addSublayer(cursorLayer)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
@@ -861,395 +644,45 @@ final class OverlayView: NSView {
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    private func setUpBezel(in root: CALayer) {
-        bezelOuter.frame = bounds
-        bezelOuter.opacity = 0
-        bezelContainer.frame = bounds
-        bezelContainer.opacity = 0.85
-
-        let side = hypot(bounds.width, bounds.height)
-        let square = CGRect(x: (bounds.width - side) / 2, y: (bounds.height - side) / 2, width: side, height: side)
-        bezelGradient.type = .conic
-        bezelGradient.colors = Self.intelligenceColors
-        bezelGradient.startPoint = CGPoint(x: 0.5, y: 0.5)
-        bezelGradient.endPoint = CGPoint(x: 0.5, y: 1)
-        bezelGradient.frame = square
-        bezelContainer.addSublayer(bezelGradient)
-
-        let clear = NSColor.white.withAlphaComponent(0).cgColor
-        bezelSheen.type = .conic
-        bezelSheen.colors = [clear, clear, NSColor.white.withAlphaComponent(0.85).cgColor, clear, clear,
-                             clear, NSColor.white.withAlphaComponent(0.5).cgColor, clear, clear]
-        bezelSheen.locations = [0, 0.18, 0.24, 0.30, 0.5, 0.68, 0.74, 0.80, 1]
-        bezelSheen.startPoint = CGPoint(x: 0.5, y: 0.5)
-        bezelSheen.endPoint = CGPoint(x: 0.5, y: 1)
-        bezelSheen.frame = square
-        bezelContainer.addSublayer(bezelSheen)
-
-        // The band hugs the very edge of the screen with square corners, so the corners fill too.
-        let edge = CGPath(rect: bounds, transform: nil)
-        for (band, width, blur) in [(bandSoft, CGFloat(34), CGFloat(30)), (bandSharp, CGFloat(8), CGFloat(4))] {
-            band.frame = bounds
-            band.path = edge
-            band.fillColor = nil
-            band.strokeColor = NSColor.black.cgColor
-            band.lineWidth = width
-            band.lineJoin = .miter
-            band.shadowColor = NSColor.black.cgColor
-            band.shadowOpacity = 1
-            band.shadowRadius = blur
-            band.shadowOffset = .zero
-            bezelMask.addSublayer(band)
-        }
-        bandSoft.opacity = 0.8
-        bezelMask.frame = bounds
-        bezelContainer.mask = bezelMask
-        bezelOuter.addSublayer(bezelContainer)
-
-        // Wipe that reveals the glow from the bottom of the screen upward.
-        let h = bounds.height
-        bezelReveal.frame = CGRect(x: 0, y: -2 * h, width: bounds.width, height: 2 * h)
-        bezelReveal.colors = [NSColor.black.cgColor, NSColor.black.cgColor, clear, clear]
-        bezelReveal.locations = [0, 0.55, 0.78, 1]
-        bezelReveal.startPoint = CGPoint(x: 0.5, y: 0)
-        bezelReveal.endPoint = CGPoint(x: 0.5, y: 1)
-        bezelOuter.mask = bezelReveal
-        root.addSublayer(bezelOuter)
-    }
-
-    private func setUpRipple(in root: CALayer, image: CGImage) {
-        rippleGroup.frame = bounds
-        rippleGroup.isHidden = true
-        let clear = NSColor.black.withAlphaComponent(0).cgColor
-        rippleMask.colors = [clear, NSColor.black.cgColor, NSColor.black.cgColor, clear]
-        rippleMask.locations = [0, 0.3, 0.7, 1]
-        rippleMask.startPoint = CGPoint(x: 0.5, y: 0)
-        rippleMask.endPoint = CGPoint(x: 0.5, y: 1)
-        rippleGroup.mask = rippleMask
-        for _ in 0..<44 {
-            let cell = CALayer()
-            cell.masksToBounds = true
-            let inner = CALayer()
-            inner.contents = image
-            inner.contentsGravity = .resize
-            inner.contentsScale = scale
-            cell.addSublayer(inner)
-            rippleGroup.addSublayer(cell)
-            rippleStrips.append((cell, inner))
-        }
-        let shine = NSColor.white.withAlphaComponent(0).cgColor
-        rippleShine.colors = [shine, NSColor.white.withAlphaComponent(0.16).cgColor, shine]
-        rippleShine.startPoint = CGPoint(x: 0.5, y: 0)
-        rippleShine.endPoint = CGPoint(x: 0.5, y: 1)
-        rippleGroup.addSublayer(rippleShine)
-        root.addSublayer(rippleGroup)
-    }
-
-    /// A glass-like wave that travels from the bottom of the screen to the top,
-    /// bending the content as it passes.
-    private func runRipple(duration: TimeInterval) {
-        rippleGroup.isHidden = false
-        rippleTimer?.invalidate()
-        let began = CACurrentMediaTime()
-        rippleTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
-            MainActor.assumeIsolated {
-                guard let self else { timer.invalidate(); return }
-                let t = min(1, (CACurrentMediaTime() - began) / duration)
-                self.layoutRipple(progress: CGFloat(t))
-                if t >= 1 {
-                    timer.invalidate()
-                    self.rippleGroup.isHidden = true
-                }
-            }
-        }
-    }
-
-    private func layoutRipple(progress t: CGFloat) {
-        let w = bounds.width, h = bounds.height
-        let band = min(h * 0.5, 460)
-        let eased = 1 - pow(1 - t, 2.2)                         // fast start, gentle finish
-        let center = -band / 2 + (h + band) * eased           // y grows upward
-        let amplitude = 16 * (1 - 0.6 * t)
-        let wavelength = band / 3
-        let spread = band * 0.28
-        func shift(_ y: CGFloat) -> CGFloat {
-            let u = y - center
-            return amplitude * exp(-(u * u) / (2 * spread * spread)) * sin(u / wavelength * 2 * .pi)
-        }
-
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        let top = center + band / 2, bottom = center - band / 2
-        let n = rippleStrips.count
-        let stripH = band / CGFloat(n)
-        for (i, strip) in rippleStrips.enumerated() {
-            let y0 = bottom + CGFloat(i) * stripH, y1 = y0 + stripH
-            let s0 = y0 - shift(y0), s1 = y1 - shift(y1)
-            guard s1 - s0 > 0.01 else { strip.cell.isHidden = true; continue }
-            strip.cell.isHidden = false
-            let frame = CGRect(x: 0, y: y0 - 0.3, width: w, height: stripH + 0.6)
-            strip.cell.frame = frame
-            let sy = stripH / (s1 - s0)
-            strip.inner.frame = CGRect(x: 0, y: y0 - s0 * sy - frame.minY, width: w, height: h * sy)
-        }
-        rippleMask.frame = CGRect(x: 0, y: bottom, width: w, height: top - bottom)
-        rippleShine.frame = CGRect(x: 0, y: center - 50, width: w, height: 100)
-        rippleShine.opacity = Float(1 - t)
-        CATransaction.commit()
-    }
-
-    private func setUpGlass(in root: CALayer) {
-        shadowLayer.frame = bounds
-        shadowLayer.shadowColor = NSColor.black.cgColor
-        shadowLayer.shadowOpacity = 0.3
-        shadowLayer.shadowRadius = 16
-        shadowLayer.shadowOffset = CGSize(width: 0, height: -4)
-        shadowMask.frame = bounds
-        shadowMask.fillRule = .evenOdd
-        shadowLayer.mask = shadowMask
-        root.addSublayer(shadowLayer)
-
-        glassGroup.frame = bounds
-        glassMask.frame = bounds
-        glassGroup.mask = glassMask
-        if let lens {
-            lens.frame = bounds
-            glassGroup.addSublayer(lens)
-        }
-
-        // Light caught inside the thick edge (only the inner half shows, thanks to the mask).
-        edgeLight.fillColor = nil
-        edgeLight.strokeColor = NSColor.white.withAlphaComponent(0.10).cgColor
-        // Faint colour fringes along the rim (chromatic aberration).
-        fringeWarm.fillColor = nil
-        fringeWarm.strokeColor = NSColor(srgbRed: 1, green: 0.62, blue: 0.35, alpha: 0.35).cgColor
-        fringeWarm.lineWidth = 5.5
-        fringeCool.fillColor = nil
-        fringeCool.strokeColor = NSColor(srgbRed: 0.4, green: 0.65, blue: 1, alpha: 0.4).cgColor
-        fringeCool.lineWidth = 3.5
-        for l in [edgeLight, fringeWarm, fringeCool] {
-            l.frame = bounds
-            l.lineJoin = .round
-            glassGroup.addSublayer(l)
-        }
-        root.addSublayer(glassGroup)
-
-        rimMask.fillColor = nil
-        rimMask.strokeColor = NSColor.black.cgColor
-        rimLayer.mask = rimMask
-        setRim(searching: false)
-        root.addSublayer(rimLayer)
-
-        for l in [shadowLayer, glassGroup, rimLayer] { l.isHidden = true }
-    }
-
-    private func setRim(searching: Bool) {
-        if searching {
-            rimLayer.colors = Self.intelligenceColors
-            rimLayer.locations = nil
-            rimMask.lineWidth = 3
-        } else {
-            rimLayer.colors = [NSColor.white.withAlphaComponent(0.9).cgColor,
-                               NSColor.white.withAlphaComponent(0.35).cgColor,
-                               NSColor.white.withAlphaComponent(0.2).cgColor,
-                               NSColor.white.withAlphaComponent(0.65).cgColor]
-            rimLayer.locations = [0, 0.4, 0.6, 1]
-            rimMask.lineWidth = 1.4
-        }
-        rimLayer.startPoint = CGPoint(x: 0, y: 1)
-        rimLayer.endPoint = CGPoint(x: 1, y: 0)
-    }
-
-    func setBlurredImage(_ image: CGImage?) {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        bgBlurLayer.contents = image
-        CATransaction.commit()
-    }
-
-    // MARK: Animations
-
-    private func fade(_ layer: CALayer, to value: Float, duration: CFTimeInterval) {
-        let from = layer.presentation()?.opacity ?? layer.opacity
-        layer.opacity = value
-        let anim = CABasicAnimation(keyPath: "opacity")
-        anim.fromValue = from
-        anim.toValue = value
-        anim.duration = duration
-        anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        layer.add(anim, forKey: "fade")
-    }
-
-    /// Screen darkens (and blurs), and with effects the rainbow edge glow sweeps in.
+    /// The screen fades to dark instead of switching at once.
     func playIntro() {
-        let dimIn = CABasicAnimation(keyPath: "opacity")
-        dimIn.fromValue = 0
-        dimIn.toValue = 1
-        dimIn.duration = 0.28
-        dimIn.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        dimLayer.add(dimIn, forKey: "intro")
-
-        guard effects else { return }
-        bgBlurLayer.add(dimIn, forKey: "intro")
-
-        // Glow rises from the bottom of the screen…
-        bezelOuter.opacity = 1
         let fadeIn = CABasicAnimation(keyPath: "opacity")
         fadeIn.fromValue = 0
         fadeIn.toValue = 1
-        fadeIn.duration = 0.25
-        bezelOuter.add(fadeIn, forKey: "intro")
-
-        let h = bounds.height
-        bezelReveal.position = CGPoint(x: bounds.midX, y: h)
-        let wipe = CABasicAnimation(keyPath: "position.y")
-        wipe.fromValue = -h
-        wipe.toValue = h
-        wipe.duration = 1.0
-        wipe.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.25, 1)
-        bezelReveal.add(wipe, forKey: "intro")
-
-        // …swells, then settles…
-        for (band, values) in [(bandSoft, [10.0, 70.0, 34.0]), (bandSharp, [2.0, 16.0, 8.0])] {
-            let swell = CAKeyframeAnimation(keyPath: "lineWidth")
-            swell.values = values
-            swell.keyTimes = [0, 0.35, 1]
-            swell.duration = 1.5
-            swell.timingFunctions = [CAMediaTimingFunction(name: .easeOut), CAMediaTimingFunction(name: .easeInEaseOut)]
-            band.add(swell, forKey: "intro")
-        }
-
-        // …and keeps flowing: colours turn, a bright wave runs around, the glow breathes.
-        let spin = CABasicAnimation(keyPath: "transform.rotation.z")
-        spin.fromValue = 0
-        spin.toValue = -2 * Double.pi
-        spin.duration = 6
-        spin.repeatCount = .infinity
-        bezelGradient.add(spin, forKey: "spin")
-
-        let wave = CABasicAnimation(keyPath: "transform.rotation.z")
-        wave.fromValue = 0
-        wave.toValue = 2 * Double.pi
-        wave.duration = 3.2
-        wave.repeatCount = .infinity
-        bezelSheen.add(wave, forKey: "wave")
-
-        let breathe = CABasicAnimation(keyPath: "opacity")
-        breathe.fromValue = 0.8
-        breathe.toValue = 0.45
-        breathe.duration = 1.6
-        breathe.autoreverses = true
-        breathe.repeatCount = .infinity
-        breathe.beginTime = CACurrentMediaTime() + 1.5
-        breathe.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        bandSoft.add(breathe, forKey: "breathe")
-
-        // Glass ripple sweeping up the screen with it.
-        runRipple(duration: 1.1)
+        fadeIn.duration = 0.22
+        fadeIn.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        dimLayer.add(fadeIn, forKey: "intro")
     }
 
-    /// Animates the edge bending in (1) or flattening out (0).
-    private func animateLens(to target: CGFloat, duration: TimeInterval) {
-        lensTarget = target
-        lensTimer?.invalidate()
-        let start = lensStrength
-        let began = CACurrentMediaTime()
-        lensTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
-            MainActor.assumeIsolated {
-                guard let self else { timer.invalidate(); return }
-                let t = min(1, (CACurrentMediaTime() - began) / max(duration, 0.001))
-                let eased = t < 0.5 ? 2 * t * t : 1 - pow(-2 * t + 2, 2) / 2
-                self.lensStrength = start + (target - start) * CGFloat(eased)
-                self.applyLens()
-                if t >= 1 { timer.invalidate() }
-            }
-        }
-    }
-
-    private func applyLens() {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        lens?.layout(rect: lensRect, strength: lensStrength)
-        let glow = Float(lensStrength)
-        edgeLight.opacity = glow
-        fringeWarm.opacity = glow
-        fringeCool.opacity = glow
-        rimLayer.opacity = 0.45 + 0.55 * glow
-        CATransaction.commit()
-    }
-
-    /// The glass flattens out to show the selection exactly as it will be saved.
-    func playReveal(duration: CFTimeInterval) {
-        guard effects else { return }
-        revealing = true
-        animateLens(to: 0, duration: duration)
-        fade(bezelOuter, to: 0, duration: duration)
-        hintLabel.isHidden = true
-    }
-
-    // MARK: Update
-
-    private func glassPath(for shape: SelectionShape) -> CGPath {
+    private func outline(for shape: SelectionShape, closed: Bool) -> CGPath {
         switch shape {
         case .rect(let r):
-            guard effects else { return CGPath(rect: r, transform: nil) }
-            let radius = min(GlassLensLayer.edgeWidth(for: r) * 1.1, r.width / 2, r.height / 2)
+            let radius = min(8, r.width / 2, r.height / 2)
             return CGPath(roundedRect: r, cornerWidth: radius, cornerHeight: radius, transform: nil)
         case .lasso:
-            return shape.path(closed: true)
+            return shape.path(closed: closed)
         }
     }
 
-    /// - Parameter glassActive: true while dragging (edges bend); false shows the plain content.
-    func update(cursor: NSPoint?, selection: SelectionShape?, drawing: Bool,
-                glassActive: Bool, searching: Bool, hint: String?) {
+    func update(cursor: NSPoint?, selection: SelectionShape?, drawing: Bool, searching: Bool, hint: String?) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
-        let outside = CGMutablePath()
-        outside.addRect(bounds)
-        var hasSelection = false
+        let dim = CGMutablePath()
+        dim.addRect(bounds)
         if let shape = selection, shape.bounds.width > 0 || shape.bounds.height > 0 {
-            hasSelection = true
-            let path = glassPath(for: shape)
-            outside.addPath(path)
+            dim.addPath(outline(for: shape, closed: true))
+            borderLayer.path = outline(for: shape, closed: !drawing)
+            borderLayer.strokeColor = searching ? NSColor.systemBlue.cgColor
+                                                : NSColor.white.withAlphaComponent(0.9).cgColor
+            borderLayer.lineWidth = searching ? 2 : 1
+            borderLayer.isHidden = false
+
             let b = shape.bounds
-
-            if effects {
-                for l in [shadowLayer, glassGroup, rimLayer] { l.isHidden = false }
-                shadowLayer.shadowPath = path
-                shadowMask.path = outside
-                glassMask.path = path
-                if case .rect(let r) = shape { lensRect = r } else { lensRect = nil }   // freeform: rim only
-                let e = GlassLensLayer.edgeWidth(for: b)
-                edgeLight.lineWidth = max(2, e * 1.4)
-                for l in [edgeLight, fringeWarm, fringeCool] { l.path = path }
-
-                let rimFrame = b.insetBy(dx: -2, dy: -2)
-                rimLayer.frame = rimFrame
-                rimMask.frame = rimLayer.bounds
-                var shift = CGAffineTransform(translationX: -rimFrame.minX, y: -rimFrame.minY)
-                rimMask.path = path.copy(using: &shift)
-                if searching != rimSearching {
-                    rimSearching = searching
-                    setRim(searching: searching)
-                }
-                borderLayer.isHidden = true
-            } else {
-                if case .rect(let r) = shape {
-                    borderLayer.path = CGPath(rect: r.insetBy(dx: -0.5, dy: -0.5), transform: nil)
-                } else {
-                    borderLayer.path = shape.path(closed: !drawing)
-                }
-                borderLayer.strokeColor = searching ? NSColor.systemBlue.cgColor : NSColor.white.cgColor
-                borderLayer.lineWidth = searching ? 2 : 1
-                borderLayer.isHidden = false
-            }
-
             if b.width >= 1 && b.height >= 1 {
                 let size = sizeLabel.setText("\(Int((b.width * scale).rounded())) × \(Int((b.height * scale).rounded()))")
-                var origin = CGPoint(x: b.minX, y: b.minY - size.height - 8)
-                if origin.y < 2 { origin.y = b.minY + 8 }
+                var origin = CGPoint(x: b.minX, y: b.minY - size.height - 6)
+                if origin.y < 2 { origin.y = b.minY + 6 }
                 origin.x = min(max(origin.x, 2), bounds.maxX - size.width - 2)
                 sizeLabel.frame = CGRect(origin: origin, size: size)
             } else {
@@ -1258,29 +691,19 @@ final class OverlayView: NSView {
         } else {
             borderLayer.isHidden = true
             sizeLabel.isHidden = true
-            lensRect = nil
-            if effects { for l in [shadowLayer, glassGroup, rimLayer] { l.isHidden = true } }
         }
-        dimLayer.path = outside
-        if effects { bgBlurMask.path = outside }
+        dimLayer.path = dim
 
         if let c = cursor {
-            let r: CGFloat = 11, gap: CGFloat = 3
-            let p = CGMutablePath()
-            p.move(to: CGPoint(x: c.x - r, y: c.y)); p.addLine(to: CGPoint(x: c.x - gap, y: c.y))
-            p.move(to: CGPoint(x: c.x + gap, y: c.y)); p.addLine(to: CGPoint(x: c.x + r, y: c.y))
-            p.move(to: CGPoint(x: c.x, y: c.y - r)); p.addLine(to: CGPoint(x: c.x, y: c.y - gap))
-            p.move(to: CGPoint(x: c.x, y: c.y + gap)); p.addLine(to: CGPoint(x: c.x, y: c.y + r))
-            cross.path = p
-            crossShadow.path = p
-            cross.isHidden = false
-            crossShadow.isHidden = false
+            // hotSpot is measured from the image's top-left; layers measure from the bottom-left.
+            cursorLayer.position = CGPoint(x: (c.x - cursorHotSpot.x).rounded(),
+                                           y: (c.y - (cursorSize.height - cursorHotSpot.y)).rounded())
+            cursorLayer.isHidden = false
         } else {
-            cross.isHidden = true
-            crossShadow.isHidden = true
+            cursorLayer.isHidden = true
         }
 
-        if let hint, !revealing {
+        if let hint {
             let size = hintLabel.setText(hint)
             hintLabel.frame = CGRect(x: (bounds.width - size.width) / 2,
                                      y: bounds.maxY - size.height - 60,
@@ -1288,37 +711,7 @@ final class OverlayView: NSView {
         } else {
             hintLabel.isHidden = true
         }
+
         CATransaction.commit()
-
-        guard effects, !revealing else { return }
-        // Glass bends while you drag and flattens when you let go (non-Insta Snap).
-        let target: CGFloat = (hasSelection && glassActive) ? 1 : (hasSelection ? 0 : 1)
-        if target != lensTarget {
-            animateLens(to: target, duration: target > 0 ? 0.15 : 0.45)
-        } else if lensTimer?.isValid != true {
-            applyLens()
-        }
-        if searching != searchingState {
-            searchingState = searching
-            fade(bezelContainer, to: searching ? 1 : 0.85, duration: 0.25)
-        }
-    }
-}
-
-/// Soft trackpad taps (Force Touch trackpads only, and only felt while touching it).
-@MainActor
-enum Haptics {
-    /// A few light pulses that follow the glass wave rising up the screen.
-    static func ripple() {
-        NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
-        for delay in [0.16, 0.34, 0.56] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
-            }
-        }
-    }
-
-    static func tap() {
-        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
     }
 }

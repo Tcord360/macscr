@@ -2,7 +2,7 @@
 
 A small menu-bar screenshot tool for macOS 14 (Sonoma) or later.
 
-- Press **⇧⌘S** (default): every screen freezes and dims with an Apple Intelligence–style glowing edge; drag to select. The selection is a liquid-glass lens with refracting edges that flattens when you let go; the background is dimmed and slightly blurred (can be turned off in Settings).
+- Press **⇧⌘S** (default): every screen freezes and fades to dark; drag to select (rounded corners, system crosshair).
 - **Insta Snap** (on by default): the shot is taken the moment you let go of the trackpad.
   Turn it off to adjust the box first (drag inside to move it), then press the
   confirm key (default **↩**) to save/copy.
