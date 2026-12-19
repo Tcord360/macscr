@@ -138,11 +138,6 @@ final class CaptureController {
             return
         }
 
-        // Start the tiny Lens browser only while the overlay is up (and only if it may be used).
-        if Settings.searchProvider == .googleLens {
-            LensBrowser.prewarm()
-        }
-
         let shots: [(NSScreen, CGImage)]
         do {
             shots = try await Self.captureAllScreens()
@@ -166,15 +161,20 @@ final class CaptureController {
         cursor = NSEvent.mouseLocation
         commandHeld = NSEvent.modifierFlags.contains(.command)
 
-        NSApp.activate()
+        // Don't activate macscr: that would bring its other windows (like Settings) to the
+        // front and make macOS leave Mission Control. The overlay is a non-activating panel
+        // that still gets the keyboard and mouse.
         for (screen, image) in shots {
-            let window = OverlayWindow(contentRect: screen.frame, styleMask: .borderless,
+            let window = OverlayWindow(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
                                        backing: .buffered, defer: false)
+            window.hidesOnDeactivate = false
+            window.becomesKeyOnlyIfNeeded = false
+            window.isFloatingPanel = true
             window.setFrame(screen.frame, display: false)
             window.isReleasedWhenClosed = false
             window.animationBehavior = .none      // no macOS "window opening" zoom: appear instantly, full size
             window.level = .screenSaver           // above the menu bar and Dock
-            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
             window.isOpaque = true
             window.backgroundColor = .black
             window.hasShadow = false
@@ -235,7 +235,7 @@ final class CaptureController {
     // MARK: Pointer handling
 
     private func detachCursor() {
-        NSCursor.hide()
+        BackgroundCursor.hide()
         CGAssociateMouseAndMouseCursorPosition(0)
         cursorDetached = true
     }
@@ -249,7 +249,7 @@ final class CaptureController {
         let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
         CGWarpMouseCursorPosition(CGPoint(x: p.x, y: primaryHeight - p.y))
         CGAssociateMouseAndMouseCursorPosition(1)
-        NSCursor.unhide()
+        BackgroundCursor.show()
     }
 
     private func awayFromCorners(_ p: NSPoint) -> NSPoint {
@@ -307,6 +307,10 @@ final class CaptureController {
             keyDown(event)
         case .flagsChanged:
             commandHeld = event.modifierFlags.contains(.command)
+            // Start the tiny Lens browser only once a search looks likely (⌘ pressed).
+            if commandHeld && searchProvider == .googleLens {
+                LensBrowser.prewarm()
+            }
             render()
         default:
             break
@@ -516,30 +520,73 @@ final class CaptureController {
 
     // MARK: Screen grab
 
-    private static func captureAllScreens() async throws -> [(NSScreen, CGImage)] {
+    /// Display list from ScreenCaptureKit, kept between captures (refreshed when
+    /// displays change or a capture fails).
+    private static var cachedContent: SCShareableContent?
+    private static var screenObserver: NSObjectProtocol?
+
+    private static func shareableContent(refresh: Bool) async throws -> SCShareableContent {
+        if screenObserver == nil {
+            screenObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+            ) { _ in
+                MainActor.assumeIsolated { CaptureController.cachedContent = nil }
+            }
+        }
+        if !refresh, let cached = cachedContent { return cached }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        var result: [(NSScreen, CGImage)] = []
-        for screen in NSScreen.screens {
+        cachedContent = content
+        return content
+    }
+
+    private static func captureAllScreens() async throws -> [(NSScreen, CGImage)] {
+        do {
+            return try await captureAllScreens(content: try await shareableContent(refresh: false))
+        } catch {
+            // The cached list may be stale (display unplugged, etc.): try once with a fresh one.
+            return try await captureAllScreens(content: try await shareableContent(refresh: true))
+        }
+    }
+
+    private static func captureAllScreens(content: SCShareableContent) async throws -> [(NSScreen, CGImage)] {
+        let screens = NSScreen.screens
+        var jobs: [(index: Int, filter: SCContentFilter, config: SCStreamConfiguration)] = []
+        for (i, screen) in screens.enumerated() {
             guard let id = screen.displayID,
                   let display = content.displays.first(where: { $0.displayID == id }) else { continue }
-            let filter = SCContentFilter(display: display, excludingWindows: [])
             let config = SCStreamConfiguration()
             config.width = Int(screen.frame.width * screen.backingScaleFactor)
             config.height = Int(screen.frame.height * screen.backingScaleFactor)
             config.showsCursor = false
             config.captureResolution = .best
-            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-            result.append((screen, image))
+            jobs.append((i, SCContentFilter(display: display, excludingWindows: []), config))
         }
-        return result
+        guard !jobs.isEmpty else { throw CaptureError.noDisplays }
+
+        // Grab every display at the same time.
+        var images: [Int: CGImage] = [:]
+        try await withThrowingTaskGroup(of: (Int, CGImage).self) { group in
+            for job in jobs {
+                let filter = job.filter, config = job.config, index = job.index
+                group.addTask {
+                    (index, try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config))
+                }
+            }
+            for try await (index, image) in group {
+                images[index] = image
+            }
+        }
+        return jobs.compactMap { job in images[job.index].map { (screens[job.index], $0) } }
     }
+
+    private enum CaptureError: Error { case noDisplays }
 
     private func showPermissionAlert() {
         ScreenPermission.showAlert()
     }
 }
 
-final class OverlayWindow: NSWindow {
+final class OverlayWindow: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 }
@@ -720,5 +767,42 @@ final class OverlayView: NSView {
         }
 
         CATransaction.commit()
+    }
+}
+
+/// Hides the pointer even though macscr isn't the active app (the overlay doesn't
+/// activate it). Uses the window server setting that lets a background app hide the
+/// cursor; without it macOS only honours hide requests from the frontmost app.
+@MainActor
+enum BackgroundCursor {
+    private typealias ConnectionID = UInt32
+    private typealias DefaultConnection = @convention(c) () -> ConnectionID
+    private typealias SetProperty = @convention(c) (ConnectionID, ConnectionID, CFString, CFTypeRef) -> Int32
+
+    private static var prepared = false
+    private static var hidden = false
+
+    private static func prepare() {
+        guard !prepared else { return }
+        prepared = true
+        guard let handle = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY),
+              let connSym = dlsym(handle, "_CGSDefaultConnection"),
+              let setSym = dlsym(handle, "CGSSetConnectionProperty") else { return }
+        let connection = unsafeBitCast(connSym, to: DefaultConnection.self)()
+        _ = unsafeBitCast(setSym, to: SetProperty.self)(connection, connection,
+                                                        "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+    }
+
+    static func hide() {
+        guard !hidden else { return }
+        prepare()
+        CGDisplayHideCursor(CGMainDisplayID())
+        hidden = true
+    }
+
+    static func show() {
+        guard hidden else { return }
+        CGDisplayShowCursor(CGMainDisplayID())
+        hidden = false
     }
 }
