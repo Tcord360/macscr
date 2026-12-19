@@ -1,4 +1,5 @@
 import Cocoa
+import QuartzCore
 import ScreenCaptureKit
 
 extension NSScreen {
@@ -9,12 +10,40 @@ extension NSScreen {
 
 /// Freezes every screen (by grabbing a still of each one), dims it, and lets
 /// the user drag out a rectangle.
+///
+/// Hot corners: while capturing, the real pointer is detached from the mouse
+/// and hidden, so it stays where it was and can never reach a screen corner.
+/// macscr draws its own crosshair and moves it from the mouse/trackpad deltas.
 @MainActor
 final class CaptureController {
     var onFinish: (() -> Void)?
-    private var windows: [NSWindow] = []
-    private var views: [SelectionView] = []
+
+    private struct Display {
+        let frame: NSRect        // global Cocoa coordinates (origin bottom-left of main screen)
+        let scale: CGFloat
+        let image: CGImage
+        let window: NSWindow
+        let view: OverlayView
+    }
+
+    private enum Drag {
+        case none
+        case creating(anchor: NSPoint)
+        case moving(originalOrigin: NSPoint, mouseStart: NSPoint)
+    }
+
+    private var displays: [Display] = []
+    private var cursor: NSPoint = .zero                      // virtual pointer, global coords
+    private var selection: (index: Int, rect: NSRect)?       // global coords
+    private var drag: Drag = .none
+    private var lastClickPoint: NSPoint?
+    private var instaSnap = true
+    private var confirmKey = Shortcut.defaultConfirm
+    private var monitor: Any?
+    private var cursorDetached = false
     private var finished = false
+
+    // MARK: Start / finish
 
     func start() async {
         let shots: [(NSScreen, CGImage)]
@@ -27,8 +56,9 @@ final class CaptureController {
         }
         guard !shots.isEmpty else { onFinish?(); return }
 
-        let instaSnap = Settings.instaSnap
-        let confirmKey = Settings.confirmKey
+        instaSnap = Settings.instaSnap
+        confirmKey = Settings.confirmKey
+        cursor = NSEvent.mouseLocation
 
         NSApp.activate()
         for (screen, image) in shots {
@@ -41,41 +71,244 @@ final class CaptureController {
             window.isOpaque = true
             window.backgroundColor = .black
             window.hasShadow = false
+            window.acceptsMouseMovedEvents = true
 
-            let scale = screen.backingScaleFactor
-            let view = SelectionView(frame: NSRect(origin: .zero, size: screen.frame.size),
-                                     image: image, scale: scale,
-                                     instaSnap: instaSnap, confirmKey: confirmKey)
-            view.onSelect = { [weak self] cropped in self?.finish(with: cropped, scale: scale) }
-            view.onCancel = { [weak self] in self?.finish(with: nil, scale: scale) }
-            view.onBegin = { [weak self] active in
-                // Only one selection at a time across all screens.
-                self?.views.filter { $0 !== active }.forEach { $0.clearSelection() }
-            }
+            let view = OverlayView(frame: NSRect(origin: .zero, size: screen.frame.size),
+                                   image: image, scale: screen.backingScaleFactor)
             window.contentView = view
             window.orderFrontRegardless()
-            windows.append(window)
-            views.append(view)
+            displays.append(Display(frame: screen.frame, scale: screen.backingScaleFactor,
+                                    image: image, window: window, view: view))
         }
 
-        // Focus the screen the mouse is on so keys work right away.
-        let mouse = NSEvent.mouseLocation
-        let keyWindow = windows.first { $0.frame.contains(mouse) } ?? windows[0]
+        // Events go to the window under the real pointer, which won't move from now on.
+        let keyWindow = displays[index(containing: cursor) ?? 0].window
         keyWindow.makeKeyAndOrderFront(nil)
         keyWindow.makeFirstResponder(keyWindow.contentView)
-        NSCursor.crosshair.set()
+
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [
+            .mouseMoved, .leftMouseDragged, .rightMouseDragged,
+            .leftMouseDown, .leftMouseUp, .rightMouseDown, .keyDown,
+        ]) { [weak self] event in
+            MainActor.assumeIsolated { self?.handle(event) }
+            return nil
+        }
+
+        detachCursor()
+        render()
     }
 
     private func finish(with image: CGImage?, scale: CGFloat) {
         guard !finished else { return }
         finished = true
-        windows.forEach { $0.orderOut(nil) }
-        windows.removeAll()
-        views.removeAll()
-        NSCursor.arrow.set()
+        if let m = monitor {
+            NSEvent.removeMonitor(m)
+            monitor = nil
+        }
+        reattachCursor()
+        displays.forEach { $0.window.orderOut(nil) }
+        displays.removeAll()
         if let image { Output.deliver(image, scale: scale) }
         onFinish?()
     }
+
+    // MARK: Pointer handling
+
+    private func detachCursor() {
+        NSCursor.hide()
+        CGAssociateMouseAndMouseCursorPosition(0)
+        cursorDetached = true
+    }
+
+    private func reattachCursor() {
+        guard cursorDetached else { return }
+        cursorDetached = false
+        CGAssociateMouseAndMouseCursorPosition(1)
+        // Put the real pointer where the crosshair ended up (but never exactly in a corner).
+        let p = awayFromCorners(cursor)
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+        CGWarpMouseCursorPosition(CGPoint(x: p.x, y: primaryHeight - p.y))
+        CGAssociateMouseAndMouseCursorPosition(1)
+        NSCursor.unhide()
+    }
+
+    private func awayFromCorners(_ p: NSPoint) -> NSPoint {
+        guard !displays.isEmpty else { return p }
+        let f = displays[currentIndex(for: p)].frame
+        let margin: CGFloat = 4
+        var q = p
+        let nearX = p.x < f.minX + margin || p.x > f.maxX - margin
+        let nearY = p.y < f.minY + margin || p.y > f.maxY - margin
+        if nearX && nearY {
+            q.x = min(max(p.x, f.minX + margin), f.maxX - margin)
+            q.y = min(max(p.y, f.minY + margin), f.maxY - margin)
+        }
+        return q
+    }
+
+    private func index(containing p: NSPoint) -> Int? {
+        displays.firstIndex { d in
+            p.x >= d.frame.minX && p.x < d.frame.maxX && p.y >= d.frame.minY && p.y < d.frame.maxY
+        }
+    }
+
+    private func currentIndex(for p: NSPoint) -> Int {
+        if let i = index(containing: p) { return i }
+        func distance(_ f: NSRect) -> CGFloat {
+            let dx = max(f.minX - p.x, 0, p.x - f.maxX)
+            let dy = max(f.minY - p.y, 0, p.y - f.maxY)
+            return dx * dx + dy * dy
+        }
+        return displays.indices.min { distance(displays[$0].frame) < distance(displays[$1].frame) } ?? 0
+    }
+
+    private func clamp(_ p: NSPoint, to f: NSRect) -> NSPoint {
+        NSPoint(x: min(max(p.x, f.minX), f.maxX), y: min(max(p.y, f.minY), f.maxY))
+    }
+
+    private static func rect(_ a: NSPoint, _ b: NSPoint) -> NSRect {
+        NSRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(a.x - b.x), height: abs(a.y - b.y))
+    }
+
+    // MARK: Events
+
+    private func handle(_ event: NSEvent) {
+        guard !finished else { return }
+        switch event.type {
+        case .mouseMoved, .leftMouseDragged, .rightMouseDragged:
+            move(by: event)
+        case .leftMouseDown:
+            mouseDown(event)
+        case .leftMouseUp:
+            mouseUp()
+        case .rightMouseDown:
+            finish(with: nil, scale: 1)          // right-click cancels
+        case .keyDown:
+            keyDown(event)
+        default:
+            break
+        }
+    }
+
+    private func move(by event: NSEvent) {
+        // deltaY is positive when moving down; Cocoa's y axis points up.
+        var p = NSPoint(x: cursor.x + event.deltaX, y: cursor.y - event.deltaY)
+
+        switch drag {
+        case .creating(let anchor):
+            guard let sel = selection else { break }
+            p = clamp(p, to: displays[sel.index].frame)
+            selection = (sel.index, Self.rect(anchor, p))
+        case .moving(let origin, let start):
+            guard var sel = selection else { break }
+            let f = displays[sel.index].frame
+            p = clamp(p, to: f)
+            sel.rect.origin.x = min(max(origin.x + p.x - start.x, f.minX), f.maxX - sel.rect.width)
+            sel.rect.origin.y = min(max(origin.y + p.y - start.y, f.minY), f.maxY - sel.rect.height)
+            selection = sel
+        case .none:
+            if index(containing: p) == nil {
+                p = clamp(p, to: displays[currentIndex(for: cursor)].frame)
+            }
+        }
+        cursor = p
+        render()
+    }
+
+    private func mouseDown(_ event: NSEvent) {
+        let idx = currentIndex(for: cursor)
+        let isDoubleClick = event.clickCount >= 2
+            && (lastClickPoint.map { hypot($0.x - cursor.x, $0.y - cursor.y) < 6 } ?? false)
+        lastClickPoint = cursor
+
+        if isDoubleClick {
+            // Double-click: the whole display.
+            drag = .none
+            selection = (idx, displays[idx].frame)
+            if instaSnap {
+                commit()
+            } else {
+                render()
+            }
+            return
+        }
+
+        if !instaSnap, let sel = selection, sel.rect.insetBy(dx: -1, dy: -1).contains(cursor) {
+            drag = .moving(originalOrigin: sel.rect.origin, mouseStart: cursor)
+        } else {
+            selection = (idx, NSRect(origin: cursor, size: .zero))
+            drag = .creating(anchor: cursor)
+        }
+        render()
+    }
+
+    private func mouseUp() {
+        if case .creating = drag {
+            drag = .none
+            if let sel = selection, sel.rect.width >= 3, sel.rect.height >= 3 {
+                if instaSnap {
+                    commit()
+                    return
+                }
+            } else {
+                selection = nil      // just a click: start over
+            }
+        } else {
+            drag = .none
+        }
+        render()
+    }
+
+    private func keyDown(_ event: NSEvent) {
+        let mods = event.modifierFlags.intersection(Shortcut.relevantModifiers)
+        if event.keyCode == 53 && mods.isEmpty {                 // Esc
+            finish(with: nil, scale: 1)
+        } else if !instaSnap, selection != nil, confirmKey.matches(event) {
+            commit()
+        }
+    }
+
+    private func commit() {
+        guard let sel = selection, sel.rect.width >= 1, sel.rect.height >= 1 else { return }
+        let d = displays[sel.index]
+        let local = sel.rect.offsetBy(dx: -d.frame.minX, dy: -d.frame.minY)
+        let sx = CGFloat(d.image.width) / d.frame.width
+        let sy = CGFloat(d.image.height) / d.frame.height
+        // View coords have origin bottom-left; image pixels have origin top-left.
+        let pixelRect = CGRect(x: local.minX * sx,
+                               y: (d.frame.height - local.maxY) * sy,
+                               width: local.width * sx,
+                               height: local.height * sy).integral
+        finish(with: d.image.cropping(to: pixelRect), scale: d.scale)
+    }
+
+    // MARK: Rendering
+
+    private func render() {
+        var dragging = false
+        if case .none = drag {} else { dragging = true }
+        let cursorIndex = (dragging ? selection?.index : nil) ?? currentIndex(for: cursor)
+
+        var hint: String? = nil
+        if !instaSnap {
+            hint = (selection != nil && !dragging)
+                ? "Press \(confirmKey.displayString) to capture  ·  drag inside to move  ·  double-click for full screen  ·  Esc to cancel"
+                : "Drag to select  ·  double-click for full screen  ·  Esc to cancel"
+        }
+
+        for (i, d) in displays.enumerated() {
+            let origin = d.frame.origin
+            let localCursor = i == cursorIndex ? NSPoint(x: cursor.x - origin.x, y: cursor.y - origin.y) : nil
+            var localSelection: NSRect? = nil
+            if let sel = selection, sel.index == i {
+                localSelection = sel.rect.offsetBy(dx: -origin.x, dy: -origin.y)
+            }
+            d.view.update(cursor: localCursor, selection: localSelection,
+                          hint: i == cursorIndex ? hint : nil)
+        }
+    }
+
+    // MARK: Screen grab
 
     private static func captureAllScreens() async throws -> [(NSScreen, CGImage)] {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -114,31 +347,92 @@ final class OverlayWindow: NSWindow {
     override var canBecomeMain: Bool { true }
 }
 
-/// Shows the frozen screen, dimmed, with the selected area at full brightness.
-final class SelectionView: NSView {
-    var onSelect: ((CGImage) -> Void)?
-    var onCancel: (() -> Void)?
-    var onBegin: ((SelectionView) -> Void)?
+/// Rounded dark label with white text.
+final class PillLayer: CALayer {
+    private let text = CATextLayer()
+    private let fontSize: CGFloat
 
-    private enum Drag {
-        case none
-        case creating(anchor: NSPoint)
-        case moving(originalOrigin: NSPoint, mouseStart: NSPoint)
+    init(fontSize: CGFloat, scale: CGFloat) {
+        self.fontSize = fontSize
+        super.init()
+        backgroundColor = NSColor.black.withAlphaComponent(0.75).cgColor
+        cornerRadius = 6
+        contentsScale = scale
+        text.contentsScale = scale
+        text.alignmentMode = .center
+        addSublayer(text)
+        isHidden = true
     }
 
-    private let image: CGImage
-    private let scale: CGFloat
-    private let instaSnap: Bool
-    private let confirmKey: Shortcut
-    private var selection: NSRect?
-    private var drag: Drag = .none
+    override init(layer: Any) {
+        fontSize = (layer as? PillLayer)?.fontSize ?? 12
+        super.init(layer: layer)
+    }
 
-    init(frame: NSRect, image: CGImage, scale: CGFloat, instaSnap: Bool, confirmKey: Shortcut) {
-        self.image = image
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    /// Sets the text and returns the pill's size.
+    func setText(_ string: String) -> CGSize {
+        let font = NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .medium)
+        let attr = NSAttributedString(string: string, attributes: [
+            .font: font, .foregroundColor: NSColor.white,
+        ])
+        let size = attr.size()
+        let padX = fontSize * 0.7, padY = fontSize * 0.35
+        let pill = CGSize(width: ceil(size.width + 2 * padX), height: ceil(size.height + 2 * padY))
+        text.string = attr
+        text.frame = CGRect(x: padX, y: padY, width: ceil(size.width), height: ceil(size.height))
+        bounds = CGRect(origin: .zero, size: pill)
+        isHidden = false
+        return pill
+    }
+}
+
+/// Shows the frozen screen, dimmed, with the selection at full brightness and
+/// macscr's own crosshair pointer. Layer-based so it stays smooth.
+final class OverlayView: NSView {
+    private let scale: CGFloat
+    private let dimLayer = CAShapeLayer()
+    private let borderLayer = CAShapeLayer()
+    private let crossShadow = CAShapeLayer()
+    private let cross = CAShapeLayer()
+    private let sizeLabel: PillLayer
+    private let hintLabel: PillLayer
+
+    init(frame: NSRect, image: CGImage, scale: CGFloat) {
         self.scale = scale
-        self.instaSnap = instaSnap
-        self.confirmKey = confirmKey
+        sizeLabel = PillLayer(fontSize: 11, scale: scale)
+        hintLabel = PillLayer(fontSize: 13, scale: scale)
         super.init(frame: frame)
+
+        let root = CALayer()
+        root.contents = image
+        root.contentsGravity = .resize
+        root.contentsScale = scale
+        layer = root
+        wantsLayer = true
+
+        dimLayer.fillRule = .evenOdd
+        dimLayer.fillColor = NSColor.black.withAlphaComponent(0.45).cgColor
+
+        borderLayer.fillColor = nil
+        borderLayer.strokeColor = NSColor.white.cgColor
+        borderLayer.lineWidth = 1
+
+        crossShadow.fillColor = nil
+        crossShadow.strokeColor = NSColor.black.withAlphaComponent(0.7).cgColor
+        crossShadow.lineWidth = 3
+        cross.fillColor = nil
+        cross.strokeColor = NSColor.white.cgColor
+        cross.lineWidth = 1
+
+        for l in [dimLayer, borderLayer, crossShadow, cross] as [CAShapeLayer] {
+            l.frame = bounds
+            l.contentsScale = scale
+            root.addSublayer(l)
+        }
+        root.addSublayer(sizeLabel)
+        root.addSublayer(hintLabel)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
@@ -146,169 +440,53 @@ final class SelectionView: NSView {
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    override func resetCursorRects() {
-        addCursorRect(bounds, cursor: .crosshair)
-    }
+    func update(cursor: NSPoint?, selection: NSRect?, hint: String?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
 
-    func clearSelection() {
-        selection = nil
-        drag = .none
-        needsDisplay = true
-    }
+        let dim = CGMutablePath()
+        dim.addRect(bounds)
+        if let s = selection, s.width > 0, s.height > 0 {
+            dim.addRect(s)
+            borderLayer.path = CGPath(rect: s.insetBy(dx: -0.5, dy: -0.5), transform: nil)
+            borderLayer.isHidden = false
 
-    // MARK: Drawing
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        ctx.draw(image, in: bounds)
-        ctx.setFillColor(NSColor.black.withAlphaComponent(0.45).cgColor)
-
-        if let rect = selection, rect.width > 0, rect.height > 0 {
-            let path = CGMutablePath()
-            path.addRect(bounds)
-            path.addRect(rect)
-            ctx.addPath(path)
-            ctx.fillPath(using: .evenOdd)
-
-            ctx.setStrokeColor(NSColor.white.cgColor)
-            ctx.setLineWidth(1)
-            ctx.stroke(rect.insetBy(dx: -0.5, dy: -0.5))
-            drawSizeLabel(for: rect)
+            let size = sizeLabel.setText("\(Int((s.width * scale).rounded())) × \(Int((s.height * scale).rounded()))")
+            var origin = CGPoint(x: s.minX, y: s.minY - size.height - 6)
+            if origin.y < 2 { origin.y = s.minY + 6 }
+            origin.x = min(max(origin.x, 2), bounds.maxX - size.width - 2)
+            sizeLabel.frame = CGRect(origin: origin, size: size)
         } else {
-            ctx.fill(bounds)
+            borderLayer.isHidden = true
+            sizeLabel.isHidden = true
         }
+        dimLayer.path = dim
 
-        if !instaSnap {
-            let hint: String
-            if selection != nil, case .none = drag {
-                hint = "Press \(confirmKey.displayString) to capture  ·  drag inside to move  ·  Esc to cancel"
-            } else {
-                hint = "Drag to select  ·  Esc to cancel"
-            }
-            drawHint(hint)
-        }
-    }
-
-    private func drawPill(_ text: String, at origin: NSPoint, fontSize: CGFloat) -> NSRect {
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .medium),
-            .foregroundColor: NSColor.white,
-        ]
-        let str = text as NSString
-        let size = str.size(withAttributes: attrs)
-        let pad: CGFloat = fontSize * 0.5
-        let bg = NSRect(x: origin.x, y: origin.y, width: size.width + 2 * pad, height: size.height + pad)
-        NSColor.black.withAlphaComponent(0.75).setFill()
-        NSBezierPath(roundedRect: bg, xRadius: 6, yRadius: 6).fill()
-        str.draw(at: NSPoint(x: bg.minX + pad, y: bg.minY + pad / 2), withAttributes: attrs)
-        return bg
-    }
-
-    private func pillSize(_ text: String, fontSize: CGFloat) -> NSSize {
-        let font = NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .medium)
-        let size = (text as NSString).size(withAttributes: [.font: font])
-        let pad: CGFloat = fontSize * 0.5
-        return NSSize(width: size.width + 2 * pad, height: size.height + pad)
-    }
-
-    private func drawSizeLabel(for rect: NSRect) {
-        let text = "\(Int((rect.width * scale).rounded())) × \(Int((rect.height * scale).rounded()))"
-        let size = pillSize(text, fontSize: 11)
-        var origin = NSPoint(x: rect.minX, y: rect.minY - size.height - 6)
-        if origin.y < 2 { origin.y = rect.minY + 4 }
-        origin.x = min(max(origin.x, 2), bounds.maxX - size.width - 2)
-        _ = drawPill(text, at: origin, fontSize: 11)
-    }
-
-    private func drawHint(_ text: String) {
-        let size = pillSize(text, fontSize: 13)
-        let origin = NSPoint(x: (bounds.width - size.width) / 2, y: bounds.maxY - size.height - 60)
-        _ = drawPill(text, at: origin, fontSize: 13)
-    }
-
-    // MARK: Mouse
-
-    private func point(for event: NSEvent) -> NSPoint {
-        let p = convert(event.locationInWindow, from: nil)
-        return NSPoint(x: min(max(p.x, 0), bounds.width), y: min(max(p.y, 0), bounds.height))
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        window?.makeKey()
-        window?.makeFirstResponder(self)
-        let p = point(for: event)
-        if !instaSnap, let sel = selection, sel.contains(p) {
-            drag = .moving(originalOrigin: sel.origin, mouseStart: p)
+        if let c = cursor {
+            let r: CGFloat = 11, gap: CGFloat = 3
+            let p = CGMutablePath()
+            p.move(to: CGPoint(x: c.x - r, y: c.y)); p.addLine(to: CGPoint(x: c.x - gap, y: c.y))
+            p.move(to: CGPoint(x: c.x + gap, y: c.y)); p.addLine(to: CGPoint(x: c.x + r, y: c.y))
+            p.move(to: CGPoint(x: c.x, y: c.y - r)); p.addLine(to: CGPoint(x: c.x, y: c.y - gap))
+            p.move(to: CGPoint(x: c.x, y: c.y + gap)); p.addLine(to: CGPoint(x: c.x, y: c.y + r))
+            cross.path = p
+            crossShadow.path = p
+            cross.isHidden = false
+            crossShadow.isHidden = false
         } else {
-            onBegin?(self)
-            drag = .creating(anchor: p)
-            selection = NSRect(origin: p, size: .zero)
+            cross.isHidden = true
+            crossShadow.isHidden = true
         }
-        needsDisplay = true
-    }
 
-    override func mouseDragged(with event: NSEvent) {
-        let p = point(for: event)
-        switch drag {
-        case .creating(let a):
-            selection = NSRect(x: min(a.x, p.x), y: min(a.y, p.y),
-                               width: abs(a.x - p.x), height: abs(a.y - p.y))
-        case .moving(let origin, let start):
-            guard var sel = selection else { break }
-            sel.origin.x = min(max(origin.x + p.x - start.x, 0), bounds.width - sel.width)
-            sel.origin.y = min(max(origin.y + p.y - start.y, 0), bounds.height - sel.height)
-            selection = sel
-        case .none:
-            break
-        }
-        needsDisplay = true
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        mouseDragged(with: event)
-        let wasCreating: Bool
-        if case .creating = drag { wasCreating = true } else { wasCreating = false }
-        drag = .none
-
-        if wasCreating {
-            guard let sel = selection, sel.width >= 3, sel.height >= 3 else {
-                // Just a click: reset and let the user try again.
-                clearSelection()
-                return
-            }
-            if instaSnap { commit() }
-        }
-        needsDisplay = true
-    }
-
-    // MARK: Keys
-
-    override func keyDown(with event: NSEvent) {
-        let mods = event.modifierFlags.intersection(Shortcut.relevantModifiers)
-        if event.keyCode == 53 && mods.isEmpty {           // Esc
-            onCancel?()
-        } else if !instaSnap, selection != nil, confirmKey.matches(event) {
-            commit()
-        }
-    }
-
-    override func cancelOperation(_ sender: Any?) {
-        onCancel?()
-    }
-
-    private func commit() {
-        guard let rect = selection, rect.width >= 1, rect.height >= 1 else { return }
-        let sx = CGFloat(image.width) / bounds.width
-        let sy = CGFloat(image.height) / bounds.height
-        // View coords have origin bottom-left; image pixels have origin top-left.
-        let pixelRect = CGRect(x: rect.minX * sx,
-                               y: (bounds.height - rect.maxY) * sy,
-                               width: rect.width * sx,
-                               height: rect.height * sy).integral
-        if let cropped = image.cropping(to: pixelRect) {
-            onSelect?(cropped)
+        if let hint {
+            let size = hintLabel.setText(hint)
+            hintLabel.frame = CGRect(x: (bounds.width - size.width) / 2,
+                                     y: bounds.maxY - size.height - 60,
+                                     width: size.width, height: size.height)
         } else {
-            onCancel?()
+            hintLabel.isHidden = true
         }
+
+        CATransaction.commit()
     }
 }

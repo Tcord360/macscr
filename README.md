@@ -6,7 +6,9 @@ A small menu-bar screenshot tool for macOS 14 (Sonoma) or later.
 - **Insta Snap** (on by default): the shot is taken the moment you let go of the trackpad.
   Turn it off to adjust the box first (drag inside to move it), then press the
   confirm key (default **↩**) to save/copy.
-- **Esc** cancels.
+- **Double-click** selects the whole screen (with Insta Snap on, it captures it straight away).
+- **Esc** or right-click cancels.
+- Hot corners don't fire while you're capturing: the real pointer is held still and hidden, and macscr draws its own crosshair.
 
 ## Menu bar icon
 
