@@ -352,7 +352,10 @@ final class LensChatWindow: NSObject, NSWindowDelegate, WKNavigationDelegate {
 
     // MARK: Flow
 
+    static var hasOpenWindows: Bool { !openWindows.isEmpty }
+
     private func start() {
+        FocusReturn.remember()
         NSApp.activate()
         window.center()
         window.makeKeyAndOrderFront(nil)
@@ -653,6 +656,8 @@ final class LensChatWindow: NSObject, NSWindowDelegate, WKNavigationDelegate {
         webView?.removeFromSuperview()
         webView = nil
         LensChatWindow.openWindows.removeAll { $0 === self }
+        // Go back to the app you were using, instead of macOS bringing up macscr's Settings.
+        FocusReturn.restore(othersOpen: !LensChatWindow.openWindows.isEmpty || LookUpPanel.hasOpenPanels)
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {

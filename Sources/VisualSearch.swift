@@ -1,6 +1,29 @@
 import Cocoa
 import VisionKit
 
+/// Remembers which app you were in when a results window opens, and goes back to it
+/// when the last one closes (instead of macOS bringing up macscr's Settings window).
+@MainActor
+enum FocusReturn {
+    private static var previous: NSRunningApplication?
+
+    /// Call just before a results window activates macscr.
+    static func remember() {
+        let front = NSWorkspace.shared.frontmostApplication
+        if let front, front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            previous = front
+        }
+    }
+
+    /// Call when a results window closes; `othersOpen` = other results windows still open.
+    static func restore(othersOpen: Bool) {
+        guard !othersOpen, let app = previous, !app.isTerminated else { return }
+        previous = nil
+        NSApp.yieldActivation(to: app)
+        app.activate(options: [])
+    }
+}
+
 /// ⌘ + select: search the selection instead of copying/saving it.
 @MainActor
 enum VisualSearch {
@@ -217,6 +240,7 @@ final class LookUpPanel: NSObject, NSWindowDelegate {
     }
 
     private func present() {
+        FocusReturn.remember()
         NSApp.activate()
         window.center()
         window.makeKeyAndOrderFront(nil)
@@ -263,5 +287,8 @@ final class LookUpPanel: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         LookUpPanel.openPanels.removeAll { $0 === self }
+        FocusReturn.restore(othersOpen: !LookUpPanel.openPanels.isEmpty || LensChatWindow.hasOpenWindows)
     }
+
+    static var hasOpenPanels: Bool { !openPanels.isEmpty }
 }
