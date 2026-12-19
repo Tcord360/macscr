@@ -208,9 +208,8 @@ final class LensChatWindow: NSObject, NSWindowDelegate, WKNavigationDelegate {
             case .image(let img, let size):
                 row = makeRow(imageBubble(img, size: size), fromUser: true)
             case .user(let text):
-                row = makeRow(textBubble(NSAttributedString(string: text, attributes: [
-                    .font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.white,
-                ]), fromUser: true), fromUser: true)
+                row = makeRow(textBubble(Markdown.render(text, color: .white, linkColor: .white),
+                                         fromUser: true), fromUser: true)
             case .loading(let text):
                 row = makeRow(loadingBubble(text), fromUser: false)
             case .google(let overview, let matches):
@@ -312,7 +311,7 @@ final class LensChatWindow: NSObject, NSWindowDelegate, WKNavigationDelegate {
         let bold: [NSAttributedString.Key: Any] = [.font: NSFont.boldSystemFont(ofSize: 12), .foregroundColor: NSColor.secondaryLabelColor]
         let out = NSMutableAttributedString()
         if let overview, !overview.isEmpty {
-            out.append(NSAttributedString(string: overview, attributes: body))
+            out.append(Markdown.render(overview))
         } else {
             out.append(NSAttributedString(string: "Here's what Google Lens found:", attributes: body))
         }
@@ -558,10 +557,59 @@ final class LensChatWindow: NSObject, NSWindowDelegate, WKNavigationDelegate {
 
     // MARK: Page scripts
 
-    /// Finds Google's AI Overview text (and a few result links) on the page.
+    /// Finds Google's AI Overview on the page and converts it to Markdown
+    /// (headings, lists, bold/italic, code, links), plus a few result links.
     private static let extractJS = #"""
     (() => {
-      const norm = s => (s || "").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+      const norm = s => (s || "").replace(/[ \t]+\n/g, "\n").replace(/\n[ \t]+/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+      const cleanHref = h => {
+        try {
+          const u = new URL(h, location.href);
+          if (/(^|\.)google\./.test(u.hostname) && u.pathname === "/url") return u.searchParams.get("q") || u.searchParams.get("url");
+          return u.href;
+        } catch (e) { return null; }
+      };
+      const BLOCK = /^(block|flex|grid|list-item|table|flow-root)$/;
+      const wrap = (s, m) => s.trim() ? s.replace(/^(\s*)([\s\S]*?)(\s*)$/, "$1" + m + "$2" + m + "$3") : s;
+      const toMD = (n, parentWeight) => {
+        if (n.nodeType === 3) return n.nodeValue.replace(/\s+/g, " ");
+        if (n.nodeType !== 1) return "";
+        const tag = n.tagName.toLowerCase();
+        if (/^(script|style|svg|img|noscript|button|textarea|input|video|canvas)$/.test(tag)) return "";
+        const cs = getComputedStyle(n);
+        if (cs.display === "none" || cs.visibility === "hidden") return "";
+        if (n.getAttribute("role") === "button" && !n.querySelector("a[href]")) return "";
+        const weight = parseInt(cs.fontWeight) || 400;
+        const kids = () => [...n.childNodes].map(c => toMD(c, weight)).join("");
+        if (tag === "br") return "\n";
+        if (tag === "pre") return "\n```\n" + (n.innerText || "").replace(/\n+$/, "") + "\n```\n";
+        if (tag === "code") return "`" + (n.textContent || "").trim() + "`";
+        if (tag === "a") {
+          const t = kids().replace(/\s+/g, " ").trim();
+          const h = cleanHref(n.getAttribute("href") || "");
+          if (!t) return "";
+          if (!h || !/^https?:/.test(h)) return t;
+          return " [" + t.replace(/[\[\]]/g, "") + "](" + h.replace(/\(/g, "%28").replace(/\)/g, "%29") + ") ";
+        }
+        if (/^h[1-6]$/.test(tag) || n.getAttribute("role") === "heading") {
+          const t = kids().replace(/\s+/g, " ").replace(/\*\*/g, "").trim();
+          return t ? "\n\n### " + t + "\n\n" : "";
+        }
+        let inner = kids();
+        const inlineBold = !BLOCK.test(cs.display) && weight >= 600 && parentWeight < 600;
+        if (tag === "strong" || tag === "b" || inlineBold) inner = wrap(inner, "**");
+        if (tag === "em" || tag === "i") inner = wrap(inner, "*");
+        if (cs.display === "list-item" || tag === "li") {
+          const p = n.parentElement;
+          const ol = p && p.tagName === "OL";
+          const depth = (() => { let d = 0, e = p; while (e) { if (e.tagName === "UL" || e.tagName === "OL") d++; e = e.parentElement; } return Math.max(d - 1, 0); })();
+          const bullet = ol ? ([...p.children].indexOf(n) + 1) + ". " : "- ";
+          return "\n" + "  ".repeat(depth) + bullet + inner.replace(/\n+/g, " ").trim() + "\n";
+        }
+        if (BLOCK.test(cs.display) || tag === "p" || tag === "ul" || tag === "ol") return "\n" + inner + "\n";
+        return inner;
+      };
+
       let overview = null, loading = false;
       const heads = [...document.querySelectorAll("div, span, h1, h2, h3, strong")]
         .filter(e => e.childElementCount <= 1 && /^AI Overview$/i.test((e.textContent || "").trim()));
@@ -576,10 +624,11 @@ final class LensChatWindow: NSObject, NSWindowDelegate, WKNavigationDelegate {
             .find(b => /^(Show more|Show all)$/i.test((b.innerText || "").trim()));
           if (more) { more.click(); window.__macscrMore = true; }
         }
-        let t = (el.innerText || "").replace(/^\s*AI Overview\s*/i, "");
-        const cut = t.search(/AI responses may include mistakes|Show more\s*$|Dive deeper in AI Mode/i);
+        let t = norm(toMD(el, 400));
+        t = t.replace(/^\s*(### )?AI Overview\s*/i, "");
+        const cut = t.search(/AI responses may include mistakes|\n\s*Show more\s*$|Dive deeper in AI Mode/i);
         if (cut > 0) t = t.slice(0, cut);
-        overview = norm(t);
+        overview = norm(t.replace(/ +([.,;:!?])/g, "$1").replace(/ {2,}/g, " "));
         loading = overview.length < 40 || /^(Generating|Searching|Thinking)/i.test(overview);
       }
       const seen = new Set(), matches = [];
