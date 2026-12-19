@@ -100,6 +100,10 @@ final class LensChatWindow: NSObject, NSWindowDelegate, WKNavigationDelegate {
     private var showingPage = false
     private var pageShownForCheck = false   // showing Google's cookie or robot check
 
+    private var firstResultsURL: URL?       // first results page (holds the image's search id)
+    private var pendingQuestion: String?     // follow-up being sent
+    private var followUpStep = 0             // 1 = re-upload with question, 2 = clean results link
+
     private var pollTimer: Timer?
     private var pollCount = 0
     private var stableCount = 0
@@ -363,9 +367,21 @@ final class LensChatWindow: NSObject, NSWindowDelegate, WKNavigationDelegate {
         ])
         self.webView = webView
 
-        // Upload the image to Lens from this web view (results belong to its session).
+        expectingResults = true
+        upload(question: nil)
+    }
+
+    /// Uploads the image to Lens from this web view (results belong to its session),
+    /// optionally together with a question.
+    private func upload(question: String?) {
+        guard let webView else { return }
         let ms = Int(Date().timeIntervalSince1970 * 1000)
-        var request = URLRequest(url: URL(string: "https://lens.google.com/v3/upload?hl=en&st=\(ms)")!)
+        var comps = URLComponents(string: "https://lens.google.com/v3/upload")!
+        var items = [URLQueryItem(name: "hl", value: "en"), URLQueryItem(name: "st", value: String(ms))]
+        if let question { items.append(URLQueryItem(name: "q", value: question)) }
+        comps.queryItems = items
+
+        var request = URLRequest(url: comps.url!)
         let boundary = "macscr-\(UUID().uuidString)"
         var body = Data()
         body.append("--\(boundary)\r\n".data(using: .utf8)!)
@@ -376,13 +392,12 @@ final class LensChatWindow: NSObject, NSWindowDelegate, WKNavigationDelegate {
         request.httpMethod = "POST"
         request.httpBody = body
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        expectingResults = true
         webView.load(request)
     }
 
     @objc private func send() {
         let question = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !question.isEmpty, let webView, webView.url != nil else { return }
+        guard !question.isEmpty, webView?.url != nil else { return }
         input.stringValue = ""
         if showingPage { setShowingPage(false) }
 
@@ -392,34 +407,38 @@ final class LensChatWindow: NSObject, NSWindowDelegate, WKNavigationDelegate {
         answerIndex = messages.count - 1
         render()
         expectingResults = true
+        pollTimer?.invalidate()
+        pollTimer = nil
 
-        // Type the question into the page's own search box; otherwise add it to the URL.
-        let quoted = (try? String(data: JSONEncoder().encode(question), encoding: .utf8)) ?? "\"\""
-        webView.evaluateJavaScript(Self.askJS + "(\(quoted))") { [weak self] result, _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                if (result as? Bool) == true {
-                    // The page may update without a full navigation, so start reading soon.
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                        MainActor.assumeIsolated {
-                            if self?.pollTimer == nil { self?.startPolling() }
-                        }
-                    }
-                } else {
-                    self.askViaURL(question)
-                }
-            }
+        // Send the picture again together with the question (doesn't depend on the old page).
+        pendingQuestion = question
+        followUpStep = 1
+        upload(question: question)
+    }
+
+    /// Next way to ask the follow-up, if the previous one was rejected or ignored.
+    private func nextFollowUpStep() {
+        guard let question = pendingQuestion else { return }
+        followUpStep += 1
+        if followUpStep == 2, let url = cleanResultsURL(question: question) {
+            webView?.load(URLRequest(url: url))
+        } else {
+            pendingQuestion = nil
+            followUpStep = 0
+            stopPolling()
+            setAnswer(.note("Google couldn't answer this follow-up here. Try Show Page and ask on Google's page, or Open in Browser."))
         }
     }
 
-    private func askViaURL(_ question: String) {
-        guard let webView, let current = webView.url,
-              var comps = URLComponents(url: current, resolvingAgainstBaseURL: false) else { return }
-        var items = comps.queryItems ?? []
-        items.removeAll { $0.name == "q" || $0.name == "start" }
+    /// The first results link with only the essentials kept, plus the question.
+    private func cleanResultsURL(question: String) -> URL? {
+        guard let first = firstResultsURL,
+              var comps = URLComponents(url: first, resolvingAgainstBaseURL: false) else { return nil }
+        let keep: Set<String> = ["vsrid", "vsint", "udm", "lns_mode", "lns_surface", "source", "hl"]
+        var items = (comps.queryItems ?? []).filter { keep.contains($0.name) }
         items.append(URLQueryItem(name: "q", value: question))
         comps.queryItems = items
-        if let url = comps.url { webView.load(URLRequest(url: url)) }
+        return comps.url
     }
 
     // MARK: Reading the results
@@ -481,6 +500,19 @@ final class LensChatWindow: NSObject, NSWindowDelegate, WKNavigationDelegate {
             return
         }
         guard expectingResults, url.path.contains("/search") else { return }
+        if firstResultsURL == nil { firstResultsURL = url }
+        if let question = pendingQuestion {
+            // Make sure Google actually took the question; otherwise try the next way.
+            let q = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name == "q" })?.value?
+                .replacingOccurrences(of: "+", with: " ") ?? ""
+            if q.trimmingCharacters(in: .whitespaces).isEmpty || !q.localizedCaseInsensitiveContains(String(question.prefix(20))) {
+                nextFollowUpStep()
+                return
+            }
+            pendingQuestion = nil
+            followUpStep = 0
+        }
         if pageShownForCheck {
             pageShownForCheck = false
             setShowingPage(false)
@@ -509,8 +541,23 @@ final class LensChatWindow: NSObject, NSWindowDelegate, WKNavigationDelegate {
         loadFailed(error)
     }
 
+    /// Google answering a follow-up with an error page (like 400): try another way instead.
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse) async -> WKNavigationResponsePolicy {
+        if navigationResponse.isForMainFrame,
+           let http = navigationResponse.response as? HTTPURLResponse,
+           http.statusCode >= 400, pendingQuestion != nil {
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.nextFollowUpStep() }
+            }
+            return .cancel
+        }
+        return .allow
+    }
+
     private func loadFailed(_ error: Error) {
-        if (error as NSError).code == NSURLErrorCancelled { return }
+        let ns = error as NSError
+        if ns.code == NSURLErrorCancelled { return }
+        if ns.domain == WKErrorDomain || ns.domain == "WebKitErrorDomain", ns.code == 102 { return }  // we cancelled it
         stopPolling()
         setAnswer(.note("Couldn't reach Google Lens: \(error.localizedDescription)"))
     }
@@ -646,25 +693,6 @@ final class LensChatWindow: NSObject, NSWindowDelegate, WKNavigationDelegate {
       }
       return JSON.stringify({ overview, loading, matches });
     })()
-    """#
-
-    /// Types a follow-up into the page's search box and submits it. Returns false if there's no box.
-    private static let askJS = #"""
-    (q => {
-      const field = document.querySelector('textarea[name="q"], input[name="q"]');
-      if (!field) return false;
-      field.focus();
-      const proto = Object.getPrototypeOf(field);
-      const setter = Object.getOwnPropertyDescriptor(proto, "value").set;
-      setter.call(field, q);
-      field.dispatchEvent(new Event("input", { bubbles: true }));
-      if (field.form) {
-        if (field.form.requestSubmit) field.form.requestSubmit(); else field.form.submit();
-      } else {
-        field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
-      }
-      return true;
-    })
     """#
 }
 
