@@ -5,6 +5,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: macos-15
@@ -12,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build
         run: ./build.sh
-      - name: Bundle zip and dmg together
+      - name: Collect zip and dmg
         run: |
           mkdir -p dist
           cp build/macscr-app.zip build/macscr.dmg dist/
@@ -20,3 +23,14 @@ jobs:
         with:
           name: macscr
           path: dist/
+      - name: Publish to the builds branch
+        run: |
+          SHA=$(git rev-parse --short HEAD)
+          cd dist
+          git init -q -b builds
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          printf '# macscr builds\n\nBuilt from %s. Download macscr-app.zip or macscr.dmg.\n' "$SHA" > README.md
+          git add -A
+          git commit -qm "Build of $SHA"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" builds
