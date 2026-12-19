@@ -172,6 +172,7 @@ final class CaptureController {
                                        backing: .buffered, defer: false)
             window.setFrame(screen.frame, display: false)
             window.isReleasedWhenClosed = false
+            window.animationBehavior = .none      // no macOS "window opening" zoom: appear instantly, full size
             window.level = .screenSaver           // above the menu bar and Dock
             window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
             window.isOpaque = true
@@ -611,6 +612,11 @@ final class OverlayView: NSView {
         root.contents = image
         root.contentsGravity = .resize
         root.contentsScale = scale
+        // Never animate size/position changes (e.g. when the window first lays out).
+        let still: [String: CAAction] = ["bounds": NSNull(), "position": NSNull(), "frame": NSNull(),
+                                         "contents": NSNull(), "transform": NSNull()]
+        root.actions = still
+        root.frame = bounds
         layer = root
         wantsLayer = true
 
@@ -637,6 +643,7 @@ final class OverlayView: NSView {
         cursorLayer.anchorPoint = .zero
         cursorLayer.isHidden = true
         root.addSublayer(cursorLayer)
+        for l in [dimLayer, borderLayer, cursorLayer] as [CALayer] { l.actions = still }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
