@@ -182,7 +182,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: Capture
 
     private func startCapture() {
-        guard capture == nil else { return }
+        // Pressing the shortcut again while capturing closes the capture (like Esc).
+        if let running = capture {
+            running.cancel()
+            return
+        }
         settingsWindow?.stopRecording()
         let controller = CaptureController()
         controller.onFinish = { [weak self] in self?.capture = nil }

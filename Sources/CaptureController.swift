@@ -42,8 +42,19 @@ final class CaptureController {
     private var monitor: Any?
     private var cursorDetached = false
     private var finished = false
+    private var cancelRequested = false
+    private var captureShortcut = Shortcut.defaultCapture
 
     // MARK: Start / finish
+
+    /// Closes the capture without taking a screenshot (Esc or the capture shortcut).
+    func cancel() {
+        if displays.isEmpty {
+            cancelRequested = true      // still grabbing the screens; stop when that's done
+        } else {
+            finish(with: nil, scale: 1)
+        }
+    }
 
     func start() async {
         let shots: [(NSScreen, CGImage)]
@@ -54,10 +65,11 @@ final class CaptureController {
             onFinish?()
             return
         }
-        guard !shots.isEmpty else { onFinish?(); return }
+        guard !shots.isEmpty, !cancelRequested else { onFinish?(); return }
 
         instaSnap = Settings.instaSnap
         confirmKey = Settings.confirmKey
+        captureShortcut = Settings.shortcut
         cursor = NSEvent.mouseLocation
 
         NSApp.activate()
@@ -261,7 +273,7 @@ final class CaptureController {
 
     private func keyDown(_ event: NSEvent) {
         let mods = event.modifierFlags.intersection(Shortcut.relevantModifiers)
-        if event.keyCode == 53 && mods.isEmpty {                 // Esc
+        if (event.keyCode == 53 && mods.isEmpty) || captureShortcut.matches(event) {   // Esc or the capture shortcut
             finish(with: nil, scale: 1)
         } else if !instaSnap, selection != nil, confirmKey.matches(event) {
             commit()
@@ -292,8 +304,8 @@ final class CaptureController {
         var hint: String? = nil
         if !instaSnap {
             hint = (selection != nil && !dragging)
-                ? "Press \(confirmKey.displayString) to capture  ·  drag inside to move  ·  double-click for full screen  ·  Esc to cancel"
-                : "Drag to select  ·  double-click for full screen  ·  Esc to cancel"
+                ? "Press \(confirmKey.displayString) to capture  ·  drag inside to move  ·  double-click for full screen  ·  Esc or \(captureShortcut.displayString) to cancel"
+                : "Drag to select  ·  double-click for full screen  ·  Esc or \(captureShortcut.displayString) to cancel"
         }
 
         for (i, d) in displays.enumerated() {

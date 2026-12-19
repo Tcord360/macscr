@@ -209,7 +209,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             note.stringValue = "The menu bar icon is hidden. Open macscr again (Applications or Spotlight) to get back here."
             note.textColor = .secondaryLabelColor
         } else {
-            note.stringValue = "Double-click while capturing for the whole screen. Esc or right-click cancels. Open macscr again any time to show this window."
+            note.stringValue = "Double-click while capturing for the whole screen. Esc, right-click or \(Settings.shortcut.displayString) again cancels. Open macscr again any time to show this window."
             note.textColor = .secondaryLabelColor
         }
     }
