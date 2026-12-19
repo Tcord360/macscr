@@ -8,16 +8,21 @@ import WebKit
 enum LensBrowser {
     private static var spare: WKWebView?
 
-    static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+    /// Identify exactly like the Safari installed on this Mac (same WebKit), so Google
+    /// sees an ordinary Safari rather than an unknown browser.
+    private static var safariSuffix: String {
+        let plist = URL(fileURLWithPath: "/Applications/Safari.app/Contents/Info.plist")
+        let version = (NSDictionary(contentsOf: plist)?["CFBundleShortVersionString"] as? String) ?? "18.0"
+        return "Version/\(version) Safari/605.1.15"
+    }
 
     static func makeWebView() -> WKWebView {
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()        // keeps Google's cookie consent between searches
+        config.websiteDataStore = .default()        // keeps Google's cookies (consent, robot check) between searches
+        config.applicationNameForUserAgent = safariSuffix
         config.mediaTypesRequiringUserActionForPlayback = .all
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
-        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 440, height: 600), configuration: config)
-        webView.customUserAgent = userAgent
-        return webView
+        return WKWebView(frame: NSRect(x: 0, y: 0, width: 440, height: 600), configuration: config)
     }
 
     /// Start WebKit while the overlay is open, so a search opens faster.
@@ -93,7 +98,7 @@ final class LensChatWindow: NSObject, NSWindowDelegate, WKNavigationDelegate {
     private var previousAnswer: String?       // so a follow-up doesn't re-read the old answer
     private var expectingResults = false
     private var showingPage = false
-    private var pageShownForConsent = false
+    private var pageShownForCheck = false   // showing Google's cookie or robot check
 
     private var pollTimer: Timer?
     private var pollCount = 0
@@ -467,19 +472,34 @@ final class LensChatWindow: NSObject, NSWindowDelegate, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard let url = webView.url else { return }
-        if url.host?.contains("consent.") == true {
-            pageShownForConsent = true
-            setAnswer(.note("Google wants you to accept or reject cookies first (only once). Choose on the page and the answer will appear here."))
-            setShowingPage(true)
+        let host = url.host ?? ""
+        if host.contains("consent.") {
+            showCheck("Google wants you to accept or reject cookies first (only once). Choose on the page and the answer will appear here.")
+            return
+        }
+        if host.contains("google.") && url.path.hasPrefix("/sorry") {
+            showCheck("Google wants to check that you're not a robot. Tick the box on the page (and finish the check if it asks); the answer will appear here. macscr keeps the result, so this shouldn't come up often.")
             return
         }
         guard expectingResults, url.path.contains("/search") else { return }
-        if pageShownForConsent {
-            pageShownForConsent = false
+        if pageShownForCheck {
+            pageShownForCheck = false
             setShowingPage(false)
             setAnswer(.loading("Asking Google Lens…"))
         }
         startPolling()
+    }
+
+    /// Shows Google's own page so you can deal with it; the chat comes back afterwards.
+    private func showCheck(_ note: String) {
+        pollTimer?.invalidate()
+        pollTimer = nil
+        expectingResults = true
+        pageShownForCheck = true
+        setAnswer(.note(note))
+        setShowingPage(true)
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
