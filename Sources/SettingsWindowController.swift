@@ -230,8 +230,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         let lens = Settings.searchProvider == .googleLens
         searchControl.selectedSegment = lens ? 0 : 1
         searchHelp.stringValue = lens
-            ? "Hold ⌘ while selecting to search the selection with Google Lens. Results open in a chat window where you can ask follow-up questions."
-            : "Hold ⌘ while selecting to open the selection in Visual Look Up (Siri knowledge, Live Text, translate)."
+            ? "Hold ⌘ when you let go of the selection to search it with Google Lens. Results open in a chat window where you can ask follow-up questions."
+            : "Hold ⌘ when you let go of the selection to open it in Visual Look Up (Siri knowledge, Live Text, translate)."
 
         copyBox.state = Settings.copyToClipboard ? .on : .off
         let save = Settings.saveToFolder

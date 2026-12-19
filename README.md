@@ -2,13 +2,13 @@
 
 A small menu-bar screenshot tool for macOS 14 (Sonoma) or later.
 
-- Press **⇧⌘S** (default): every screen freezes and dims with an Apple Intelligence–style glowing edge; drag to select. The selection is a frosted glass panel that clears up when you let go (can be turned off in Settings).
+- Press **⇧⌘S** (default): every screen freezes and dims with an Apple Intelligence–style glowing edge; drag to select. The selection is a liquid-glass lens with refracting edges that flattens when you let go; the background is dimmed and slightly blurred (can be turned off in Settings).
 - **Insta Snap** (on by default): the shot is taken the moment you let go of the trackpad.
   Turn it off to adjust the box first (drag inside to move it), then press the
   confirm key (default **↩**) to save/copy.
 - **Double-click** selects the whole screen (with Insta Snap on, it captures it straight away).
 - **Selection modes** (Settings): Rectangle, or Freeform — draw any shape and the ends are joined when you let go (the outside is transparent).
-- **Hold ⌘ while selecting** to search the selection instead of copying it: Google Lens (results appear in a chat-style window where you can ask follow-up questions; a tiny built-in browser runs only while the overlay or that window is open) or Siri's Visual Look Up (choose in Settings).
+- **Hold ⌘ when you let go of the selection** to search the selection instead of copying it: Google Lens (results appear in a chat-style window where you can ask follow-up questions; a tiny built-in browser runs only while the overlay or that window is open) or Siri's Visual Look Up (choose in Settings).
 - **Tap empty space**, Esc, right-click, or press the capture shortcut again to close.
 - Hot corners don't fire while you're capturing: the real pointer is held still and hidden, and macscr draws its own crosshair.
 
