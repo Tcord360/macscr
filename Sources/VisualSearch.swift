@@ -18,13 +18,18 @@ enum VisualSearch {
 
 // MARK: - Google Lens
 
-/// Opens Google Lens with the image. The upload has to come from the browser
-/// itself (Lens ties results to the browser session that uploaded the image),
-/// so macscr writes a small local page that posts the image to Lens and opens it.
+/// Google Lens. In the browser the upload has to come from the browser itself
+/// (Lens ties results to the session that uploaded the image), so macscr writes
+/// a small local page that posts the image to Lens and opens it.
 @MainActor
 enum GoogleLens {
+    /// Opens macscr's Lens chat window.
     static func search(_ image: CGImage) {
-        guard let png = VisualSearch.pngData(image) else { return }
+        LensChatWindow.show(image: image)
+    }
+
+    /// Opens Google Lens with the image in the default browser.
+    static func openInBrowser(_ png: Data) {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent("macscr-lens", isDirectory: true)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)

@@ -138,6 +138,11 @@ final class CaptureController {
             return
         }
 
+        // Start the tiny Lens browser only while the overlay is up (and only if it may be used).
+        if Settings.searchProvider == .googleLens {
+            LensBrowser.prewarm()
+        }
+
         let shots: [(NSScreen, CGImage)]
         do {
             shots = try await Self.captureAllScreens()
@@ -146,7 +151,11 @@ final class CaptureController {
             onFinish?()
             return
         }
-        guard !shots.isEmpty, !cancelRequested else { onFinish?(); return }
+        guard !shots.isEmpty, !cancelRequested else {
+            LensBrowser.discardPrewarmed()
+            onFinish?()
+            return
+        }
 
         instaSnap = Settings.instaSnap
         freeform = Settings.selectionMode == .freeform
@@ -206,6 +215,10 @@ final class CaptureController {
         reattachCursor()
         displays.forEach { $0.window.orderOut(nil) }
         displays.removeAll()
+        let lensSearch = image != nil && search && searchProvider == .googleLens
+        if !lensSearch {
+            LensBrowser.discardPrewarmed()      // no Lens window coming: free WebKit right away
+        }
         if let image {
             if search {
                 VisualSearch.run(image, scale: scale)
