@@ -8,8 +8,64 @@ extension NSScreen {
     }
 }
 
+/// A selection: a rectangle, or a freeform lasso (closed when released).
+enum SelectionShape {
+    case rect(NSRect)
+    case lasso([NSPoint])
+
+    var bounds: NSRect {
+        switch self {
+        case .rect(let r):
+            return r
+        case .lasso(let pts):
+            guard let first = pts.first else { return .zero }
+            var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
+            for p in pts {
+                minX = min(minX, p.x); maxX = max(maxX, p.x)
+                minY = min(minY, p.y); maxY = max(maxY, p.y)
+            }
+            return NSRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+        }
+    }
+
+    func path(closed: Bool = true) -> CGPath {
+        switch self {
+        case .rect(let r):
+            return CGPath(rect: r, transform: nil)
+        case .lasso(let pts):
+            let path = CGMutablePath()
+            guard let first = pts.first else { return path }
+            path.move(to: first)
+            for p in pts.dropFirst() { path.addLine(to: p) }
+            if closed { path.closeSubpath() }
+            return path
+        }
+    }
+
+    var isUsable: Bool {
+        let b = bounds
+        guard b.width >= 3, b.height >= 3 else { return false }
+        if case .lasso(let pts) = self { return pts.count >= 3 }
+        return true
+    }
+
+    func contains(_ p: NSPoint) -> Bool {
+        switch self {
+        case .rect(let r): return r.insetBy(dx: -1, dy: -1).contains(p)
+        case .lasso: return path().contains(p, using: .evenOdd)
+        }
+    }
+
+    func offsetBy(dx: CGFloat, dy: CGFloat) -> SelectionShape {
+        switch self {
+        case .rect(let r): return .rect(r.offsetBy(dx: dx, dy: dy))
+        case .lasso(let pts): return .lasso(pts.map { NSPoint(x: $0.x + dx, y: $0.y + dy) })
+        }
+    }
+}
+
 /// Freezes every screen (by grabbing a still of each one), dims it, and lets
-/// the user drag out a rectangle.
+/// the user drag out a selection.
 ///
 /// Hot corners: while capturing, the real pointer is detached from the mouse
 /// and hidden, so it stays where it was and can never reach a screen corner.
@@ -28,33 +84,52 @@ final class CaptureController {
 
     private enum Drag {
         case none
-        case creating(anchor: NSPoint)
-        case moving(originalOrigin: NSPoint, mouseStart: NSPoint)
+        case creatingRect(anchor: NSPoint)
+        case creatingLasso
+        case moving(original: SelectionShape, mouseStart: NSPoint)
+
+        var isCreating: Bool {
+            switch self {
+            case .creatingRect, .creatingLasso: return true
+            default: return false
+            }
+        }
+        var isActive: Bool {
+            if case .none = self { return false }
+            return true
+        }
     }
 
     private var displays: [Display] = []
-    private var cursor: NSPoint = .zero                      // virtual pointer, global coords
-    private var selection: (index: Int, rect: NSRect)?       // global coords
+    private var cursor: NSPoint = .zero                          // virtual pointer, global coords
+    private var selection: (index: Int, shape: SelectionShape)?  // global coords
     private var drag: Drag = .none
     private var lastClickPoint: NSPoint?
+    private var pendingExit: DispatchWorkItem?
+    private var commandHeld = false
+    private var searchArmed = false                              // ⌘ was held during this selection
+
     private var instaSnap = true
+    private var freeform = false
+    private var searchProvider = SearchProvider.googleLens
     private var confirmKey = Shortcut.defaultConfirm
+    private var captureShortcut = Shortcut.defaultCapture
+
     private var monitor: Any?
     private var cursorDetached = false
     private var finished = false
     private var cancelRequested = false
-    private var captureShortcut = Shortcut.defaultCapture
-
-    // MARK: Start / finish
 
     /// Closes the capture without taking a screenshot (Esc or the capture shortcut).
     func cancel() {
         if displays.isEmpty {
             cancelRequested = true      // still grabbing the screens; stop when that's done
         } else {
-            finish(with: nil, scale: 1)
+            finish(with: nil, scale: 1, search: false)
         }
     }
+
+    // MARK: Start / finish
 
     func start() async {
         guard ScreenPermission.isGranted else {
@@ -74,9 +149,12 @@ final class CaptureController {
         guard !shots.isEmpty, !cancelRequested else { onFinish?(); return }
 
         instaSnap = Settings.instaSnap
+        freeform = Settings.selectionMode == .freeform
+        searchProvider = Settings.searchProvider
         confirmKey = Settings.confirmKey
         captureShortcut = Settings.shortcut
         cursor = NSEvent.mouseLocation
+        commandHeld = NSEvent.modifierFlags.contains(.command)
 
         NSApp.activate()
         for (screen, image) in shots {
@@ -106,7 +184,7 @@ final class CaptureController {
 
         monitor = NSEvent.addLocalMonitorForEvents(matching: [
             .mouseMoved, .leftMouseDragged, .rightMouseDragged,
-            .leftMouseDown, .leftMouseUp, .rightMouseDown, .keyDown,
+            .leftMouseDown, .leftMouseUp, .rightMouseDown, .keyDown, .flagsChanged,
         ]) { [weak self] event in
             MainActor.assumeIsolated { self?.handle(event) }
             return nil
@@ -116,9 +194,11 @@ final class CaptureController {
         render()
     }
 
-    private func finish(with image: CGImage?, scale: CGFloat) {
+    private func finish(with image: CGImage?, scale: CGFloat, search: Bool) {
         guard !finished else { return }
         finished = true
+        pendingExit?.cancel()
+        pendingExit = nil
         if let m = monitor {
             NSEvent.removeMonitor(m)
             monitor = nil
@@ -126,7 +206,13 @@ final class CaptureController {
         reattachCursor()
         displays.forEach { $0.window.orderOut(nil) }
         displays.removeAll()
-        if let image { Output.deliver(image, scale: scale) }
+        if let image {
+            if search {
+                VisualSearch.run(image, scale: scale)
+            } else {
+                Output.deliver(image, scale: scale)
+            }
+        }
         onFinish?()
     }
 
@@ -198,11 +284,15 @@ final class CaptureController {
         case .leftMouseDown:
             mouseDown(event)
         case .leftMouseUp:
-            mouseUp()
+            mouseUp(event)
         case .rightMouseDown:
-            finish(with: nil, scale: 1)          // right-click cancels
+            finish(with: nil, scale: 1, search: false)       // right-click cancels
         case .keyDown:
             keyDown(event)
+        case .flagsChanged:
+            commandHeld = event.modifierFlags.contains(.command)
+            if commandHeld && drag.isActive { searchArmed = true }
+            render()
         default:
             break
         }
@@ -211,19 +301,28 @@ final class CaptureController {
     private func move(by event: NSEvent) {
         // deltaY is positive when moving down; Cocoa's y axis points up.
         var p = NSPoint(x: cursor.x + event.deltaX, y: cursor.y - event.deltaY)
+        if event.modifierFlags.contains(.command) && drag.isActive { searchArmed = true }
 
         switch drag {
-        case .creating(let anchor):
+        case .creatingRect(let anchor):
             guard let sel = selection else { break }
             p = clamp(p, to: displays[sel.index].frame)
-            selection = (sel.index, Self.rect(anchor, p))
-        case .moving(let origin, let start):
-            guard var sel = selection else { break }
+            selection = (sel.index, .rect(Self.rect(anchor, p)))
+        case .creatingLasso:
+            guard let sel = selection, case .lasso(var pts) = sel.shape else { break }
+            p = clamp(p, to: displays[sel.index].frame)
+            if let last = pts.last, hypot(last.x - p.x, last.y - p.y) >= 1.5 {
+                pts.append(p)
+                selection = (sel.index, .lasso(pts))
+            }
+        case .moving(let original, let start):
+            guard let sel = selection else { break }
             let f = displays[sel.index].frame
             p = clamp(p, to: f)
-            sel.rect.origin.x = min(max(origin.x + p.x - start.x, f.minX), f.maxX - sel.rect.width)
-            sel.rect.origin.y = min(max(origin.y + p.y - start.y, f.minY), f.maxY - sel.rect.height)
-            selection = sel
+            let b = original.bounds
+            let dx = min(max(p.x - start.x, f.minX - b.minX), f.maxX - b.maxX)
+            let dy = min(max(p.y - start.y, f.minY - b.minY), f.maxY - b.maxY)
+            selection = (sel.index, original.offsetBy(dx: dx, dy: dy))
         case .none:
             if index(containing: p) == nil {
                 p = clamp(p, to: displays[currentIndex(for: cursor)].frame)
@@ -234,7 +333,12 @@ final class CaptureController {
     }
 
     private func mouseDown(_ event: NSEvent) {
+        // A second click arrived: this isn't a "tap to close".
+        pendingExit?.cancel()
+        pendingExit = nil
+
         let idx = currentIndex(for: cursor)
+        let withCommand = event.modifierFlags.contains(.command)
         let isDoubleClick = event.clickCount >= 2
             && (lastClickPoint.map { hypot($0.x - cursor.x, $0.y - cursor.y) < 6 } ?? false)
         lastClickPoint = cursor
@@ -242,7 +346,8 @@ final class CaptureController {
         if isDoubleClick {
             // Double-click: the whole display.
             drag = .none
-            selection = (idx, displays[idx].frame)
+            selection = (idx, .rect(displays[idx].frame))
+            searchArmed = withCommand
             if instaSnap {
                 commit()
             } else {
@@ -251,28 +356,44 @@ final class CaptureController {
             return
         }
 
-        if !instaSnap, let sel = selection, sel.rect.insetBy(dx: -1, dy: -1).contains(cursor) {
-            drag = .moving(originalOrigin: sel.rect.origin, mouseStart: cursor)
+        if !instaSnap, let sel = selection, sel.index == idx, sel.shape.contains(cursor) {
+            drag = .moving(original: sel.shape, mouseStart: cursor)
+            if withCommand { searchArmed = true }
         } else {
-            selection = (idx, NSRect(origin: cursor, size: .zero))
-            drag = .creating(anchor: cursor)
+            searchArmed = withCommand
+            if freeform {
+                selection = (idx, .lasso([cursor]))
+                drag = .creatingLasso
+            } else {
+                selection = (idx, .rect(NSRect(origin: cursor, size: .zero)))
+                drag = .creatingRect(anchor: cursor)
+            }
         }
         render()
     }
 
-    private func mouseUp() {
-        if case .creating = drag {
-            drag = .none
-            if let sel = selection, sel.rect.width >= 3, sel.rect.height >= 3 {
+    private func mouseUp(_ event: NSEvent) {
+        let wasCreating = drag.isCreating
+        drag = .none
+        if event.modifierFlags.contains(.command) && selection != nil { searchArmed = true }
+
+        if wasCreating {
+            if let sel = selection, sel.shape.isUsable {
                 if instaSnap {
                     commit()
                     return
                 }
             } else {
-                selection = nil      // just a click: start over
+                // A tap on empty space closes the overlay. Wait for the double-click
+                // window first, since a second click means "whole screen".
+                selection = nil
+                searchArmed = false
+                let work = DispatchWorkItem { [weak self] in
+                    MainActor.assumeIsolated { self?.finish(with: nil, scale: 1, search: false) }
+                }
+                pendingExit = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + NSEvent.doubleClickInterval, execute: work)
             }
-        } else {
-            drag = .none
         }
         render()
     }
@@ -280,49 +401,99 @@ final class CaptureController {
     private func keyDown(_ event: NSEvent) {
         let mods = event.modifierFlags.intersection(Shortcut.relevantModifiers)
         if (event.keyCode == 53 && mods.isEmpty) || captureShortcut.matches(event) {   // Esc or the capture shortcut
-            finish(with: nil, scale: 1)
-        } else if !instaSnap, selection != nil, confirmKey.matches(event) {
-            commit()
+            finish(with: nil, scale: 1, search: false)
+        } else if !instaSnap, selection != nil {
+            if confirmKey.matches(event) {
+                commit()
+            } else if mods.contains(.command), confirmKey.matches(event, ignoring: .command) {
+                searchArmed = true          // ⌘ + confirm key searches
+                commit()
+            }
         }
     }
 
     private func commit() {
-        guard let sel = selection, sel.rect.width >= 1, sel.rect.height >= 1 else { return }
+        guard let sel = selection, sel.shape.isUsable else { return }
         let d = displays[sel.index]
-        let local = sel.rect.offsetBy(dx: -d.frame.minX, dy: -d.frame.minY)
-        let sx = CGFloat(d.image.width) / d.frame.width
-        let sy = CGFloat(d.image.height) / d.frame.height
-        // View coords have origin bottom-left; image pixels have origin top-left.
-        let pixelRect = CGRect(x: local.minX * sx,
-                               y: (d.frame.height - local.maxY) * sy,
-                               width: local.width * sx,
-                               height: local.height * sy).integral
-        finish(with: d.image.cropping(to: pixelRect), scale: d.scale)
+        let local = sel.shape.offsetBy(dx: -d.frame.minX, dy: -d.frame.minY)
+        let search = searchArmed || commandHeld
+        finish(with: Self.crop(d.image, frameSize: d.frame.size, shape: local), scale: d.scale, search: search)
+    }
+
+    /// Crops the frozen screen to the selection. Freeform selections become a PNG
+    /// with transparency outside the lasso.
+    private static func crop(_ image: CGImage, frameSize: NSSize, shape: SelectionShape) -> CGImage? {
+        let sx = CGFloat(image.width) / frameSize.width
+        let sy = CGFloat(image.height) / frameSize.height
+
+        switch shape {
+        case .rect(let r):
+            // View coords have origin bottom-left; image pixels have origin top-left.
+            let pixelRect = CGRect(x: r.minX * sx, y: (frameSize.height - r.maxY) * sy,
+                                   width: r.width * sx, height: r.height * sy).integral
+            return image.cropping(to: pixelRect)
+
+        case .lasso(let pts):
+            // Work in pixel space with the origin bottom-left (same as a bitmap context).
+            let b = shape.bounds
+            let box = CGRect(x: b.minX * sx, y: b.minY * sy, width: b.width * sx, height: b.height * sy).integral
+            let w = Int(box.width), h = Int(box.height)
+            guard w > 0, h > 0 else { return nil }
+            let space = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!
+            guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+                    ?? CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                 space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+            let path = CGMutablePath()
+            for (i, p) in pts.enumerated() {
+                let q = CGPoint(x: p.x * sx - box.minX, y: p.y * sy - box.minY)
+                if i == 0 { path.move(to: q) } else { path.addLine(to: q) }
+            }
+            path.closeSubpath()
+            ctx.addPath(path)
+            ctx.clip(using: .evenOdd)
+            ctx.interpolationQuality = .none
+            ctx.draw(image, in: CGRect(x: -box.minX, y: -box.minY,
+                                       width: CGFloat(image.width), height: CGFloat(image.height)))
+            return ctx.makeImage()
+        }
     }
 
     // MARK: Rendering
 
     private func render() {
-        var dragging = false
-        if case .none = drag {} else { dragging = true }
+        let dragging = drag.isActive
         let cursorIndex = (dragging ? selection?.index : nil) ?? currentIndex(for: cursor)
+        let searching = selection != nil && (searchArmed || commandHeld)
+        let name = searchProvider.displayName
 
         var hint: String? = nil
-        if !instaSnap {
+        if searching {
+            hint = instaSnap && dragging
+                ? "Let go to search with \(name)"
+                : (instaSnap ? "⌘ held: drag to search with \(name)"
+                             : "Press \(confirmKey.displayString) to search with \(name)  ·  Esc to cancel")
+        } else if commandHeld {
+            hint = "Select an area to search it with \(name)"
+        } else if !instaSnap {
             hint = (selection != nil && !dragging)
-                ? "Press \(confirmKey.displayString) to capture  ·  drag inside to move  ·  double-click for full screen  ·  Esc or \(captureShortcut.displayString) to cancel"
-                : "Drag to select  ·  double-click for full screen  ·  Esc or \(captureShortcut.displayString) to cancel"
+                ? "Press \(confirmKey.displayString) to capture  ·  drag inside to move  ·  ⌘ to search  ·  Esc or \(captureShortcut.displayString) to cancel"
+                : "Drag to select  ·  double-click for full screen  ·  hold ⌘ to search  ·  Esc to cancel"
         }
+
+        let drawingLasso: Bool
+        if case .creatingLasso = drag { drawingLasso = true } else { drawingLasso = false }
 
         for (i, d) in displays.enumerated() {
             let origin = d.frame.origin
             let localCursor = i == cursorIndex ? NSPoint(x: cursor.x - origin.x, y: cursor.y - origin.y) : nil
-            var localSelection: NSRect? = nil
+            var local: SelectionShape? = nil
             if let sel = selection, sel.index == i {
-                localSelection = sel.rect.offsetBy(dx: -origin.x, dy: -origin.y)
+                local = sel.shape.offsetBy(dx: -origin.x, dy: -origin.y)
             }
-            d.view.update(cursor: localCursor, selection: localSelection,
-                          hint: i == cursorIndex ? hint : nil)
+            d.view.update(cursor: localCursor, selection: local, drawing: drawingLasso,
+                          searching: searching, hint: i == cursorIndex ? hint : nil)
         }
     }
 
@@ -427,6 +598,7 @@ final class OverlayView: NSView {
         borderLayer.fillColor = nil
         borderLayer.strokeColor = NSColor.white.cgColor
         borderLayer.lineWidth = 1
+        borderLayer.lineJoin = .round
 
         crossShadow.fillColor = nil
         crossShadow.strokeColor = NSColor.black.withAlphaComponent(0.7).cgColor
@@ -449,22 +621,33 @@ final class OverlayView: NSView {
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    func update(cursor: NSPoint?, selection: NSRect?, hint: String?) {
+    func update(cursor: NSPoint?, selection: SelectionShape?, drawing: Bool, searching: Bool, hint: String?) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
         let dim = CGMutablePath()
         dim.addRect(bounds)
-        if let s = selection, s.width > 0, s.height > 0 {
-            dim.addRect(s)
-            borderLayer.path = CGPath(rect: s.insetBy(dx: -0.5, dy: -0.5), transform: nil)
+        if let shape = selection, shape.bounds.width > 0 || shape.bounds.height > 0 {
+            dim.addPath(shape.path(closed: true))
+            if case .rect(let r) = shape {
+                borderLayer.path = CGPath(rect: r.insetBy(dx: -0.5, dy: -0.5), transform: nil)
+            } else {
+                borderLayer.path = shape.path(closed: !drawing)
+            }
+            borderLayer.strokeColor = searching ? NSColor.systemBlue.cgColor : NSColor.white.cgColor
+            borderLayer.lineWidth = searching ? 2 : 1
             borderLayer.isHidden = false
 
-            let size = sizeLabel.setText("\(Int((s.width * scale).rounded())) × \(Int((s.height * scale).rounded()))")
-            var origin = CGPoint(x: s.minX, y: s.minY - size.height - 6)
-            if origin.y < 2 { origin.y = s.minY + 6 }
-            origin.x = min(max(origin.x, 2), bounds.maxX - size.width - 2)
-            sizeLabel.frame = CGRect(origin: origin, size: size)
+            let s = shape.bounds
+            if s.width >= 1 && s.height >= 1 {
+                let size = sizeLabel.setText("\(Int((s.width * scale).rounded())) × \(Int((s.height * scale).rounded()))")
+                var origin = CGPoint(x: s.minX, y: s.minY - size.height - 6)
+                if origin.y < 2 { origin.y = s.minY + 6 }
+                origin.x = min(max(origin.x, 2), bounds.maxX - size.width - 2)
+                sizeLabel.frame = CGRect(origin: origin, size: size)
+            } else {
+                sizeLabel.isHidden = true
+            }
         } else {
             borderLayer.isHidden = true
             sizeLabel.isHidden = true

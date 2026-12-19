@@ -38,9 +38,9 @@ struct Shortcut: Codable, Equatable {
         return s + keyLabel
     }
 
-    func matches(_ event: NSEvent) -> Bool {
-        let mods = event.modifierFlags.intersection(Shortcut.relevantModifiers).rawValue
-        guard mods == modifierFlags else { return false }
+    func matches(_ event: NSEvent, ignoring ignored: NSEvent.ModifierFlags = []) -> Bool {
+        let mods = event.modifierFlags.intersection(Shortcut.relevantModifiers).subtracting(ignored).rawValue
+        guard mods == NSEvent.ModifierFlags(rawValue: modifierFlags).subtracting(ignored).rawValue else { return false }
         if UInt32(event.keyCode) == keyCode { return true }
         // Treat the keypad Enter key the same as Return.
         return keyCode == UInt32(kVK_Return) && event.keyCode == UInt16(kVK_ANSI_KeypadEnter)
@@ -65,6 +65,21 @@ enum KeyNames {
         if let s = special[event.keyCode] { return s }
         let chars = event.characters(byApplyingModifiers: []) ?? event.charactersIgnoringModifiers ?? "?"
         return chars.uppercased()
+    }
+}
+
+enum SelectionMode: String {
+    case rectangle, freeform
+}
+
+enum SearchProvider: String {
+    case googleLens, siri
+
+    var displayName: String {
+        switch self {
+        case .googleLens: return "Google Lens"
+        case .siri: return "Visual Look Up"
+        }
     }
 }
 
@@ -137,6 +152,18 @@ enum Settings {
     static var showMenuBarIcon: Bool {
         get { defaults.bool(forKey: "showMenuBarIcon") }
         set { setBool(newValue, forKey: "showMenuBarIcon") }
+    }
+
+    /// Rectangle drag, or freeform lasso that closes itself when released.
+    static var selectionMode: SelectionMode {
+        get { SelectionMode(rawValue: defaults.string(forKey: "selectionMode") ?? "") ?? .rectangle }
+        set { defaults.set(newValue.rawValue, forKey: "selectionMode"); notify() }
+    }
+
+    /// What holding ⌘ while selecting does.
+    static var searchProvider: SearchProvider {
+        get { SearchProvider(rawValue: defaults.string(forKey: "searchProvider") ?? "") ?? .googleLens }
+        set { defaults.set(newValue.rawValue, forKey: "searchProvider"); notify() }
     }
 
     static var saveFolder: URL {

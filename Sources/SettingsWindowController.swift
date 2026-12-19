@@ -81,6 +81,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let confirmReset = NSButton(title: "Reset to ↩", target: nil, action: nil)
     private let confirmHelp = NSTextField(labelWithString: "Press this key to save/copy the selection.")
 
+    private let modeControl = NSSegmentedControl(labels: ["Rectangle", "Freeform"],
+                                                 trackingMode: .selectOne, target: nil, action: nil)
+    private let modeHelp = NSTextField(labelWithString: "")
+    private let searchControl = NSSegmentedControl(labels: ["Google Lens", "Siri (Visual Look Up)"],
+                                                   trackingMode: .selectOne, target: nil, action: nil)
+    private let searchHelp = NSTextField(wrappingLabelWithString: "")
+
     private let copyBox = NSButton(checkboxWithTitle: "Copy to clipboard", target: nil, action: nil)
     private let saveBox = NSButton(checkboxWithTitle: "Save to folder", target: nil, action: nil)
     private let folderLabel = NSTextField(labelWithString: "")
@@ -145,6 +152,16 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         chooseButton.target = self
         chooseButton.action = #selector(chooseFolder)
 
+        modeControl.target = self
+        modeControl.action = #selector(modeChanged)
+        searchControl.target = self
+        searchControl.action = #selector(searchChanged)
+        for help in [modeHelp, searchHelp] {
+            help.textColor = .secondaryLabelColor
+            help.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        }
+        searchHelp.preferredMaxLayoutWidth = 360
+
         note.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         note.preferredMaxLayoutWidth = 360
 
@@ -154,19 +171,23 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             [empty, loginBox],                                                // 1
             [empty, iconBox],                                                 // 2
             [label("Shortcut"), row([shortcutRecorder, shortcutReset])],      // 3
-            [label("Capture"), instaBox],                                     // 4
-            [empty, row([confirmRecorder, confirmReset])],                    // 5
-            [empty, confirmHelp],                                             // 6
-            [label("Output"), copyBox],                                       // 7
-            [empty, saveBox],                                                 // 8
-            [empty, row([folderLabel, chooseButton])],                        // 9
-            [empty, note],                                                    // 10
+            [label("Selection"), modeControl],                                // 4
+            [empty, modeHelp],                                                // 5
+            [label("Capture"), instaBox],                                     // 6
+            [empty, row([confirmRecorder, confirmReset])],                    // 7
+            [empty, confirmHelp],                                             // 8
+            [label("⌘ Search"), searchControl],                               // 9
+            [empty, searchHelp],                                              // 10
+            [label("Output"), copyBox],                                       // 11
+            [empty, saveBox],                                                 // 12
+            [empty, row([folderLabel, chooseButton])],                        // 13
+            [empty, note],                                                    // 14
         ])
         grid.column(at: 0).xPlacement = .trailing
         grid.yPlacement = .center
         grid.rowSpacing = 8
         grid.columnSpacing = 12
-        for i in [3, 4, 7, 10] { grid.row(at: i).topPadding = 14 }
+        for i in [3, 4, 6, 9, 11, 14] { grid.row(at: i).topPadding = 14 }
         grid.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(grid)
 
@@ -195,6 +216,18 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             ? "Turn off Insta Snap to confirm with a key (default ↩) and adjust the box first."
             : "Press this key to save/copy the selection. Drag inside the box to move it."
 
+        let freeform = Settings.selectionMode == .freeform
+        modeControl.selectedSegment = freeform ? 1 : 0
+        modeHelp.stringValue = freeform
+            ? "Draw any shape; when you let go the ends are joined. The outside is transparent."
+            : "Drag a rectangle."
+
+        let lens = Settings.searchProvider == .googleLens
+        searchControl.selectedSegment = lens ? 0 : 1
+        searchHelp.stringValue = lens
+            ? "Hold ⌘ while selecting to search the selection with Google Lens in your browser, where you can also ask questions about it."
+            : "Hold ⌘ while selecting to open the selection in Visual Look Up (Siri knowledge, Live Text, translate)."
+
         copyBox.state = Settings.copyToClipboard ? .on : .off
         let save = Settings.saveToFolder
         saveBox.state = save ? .on : .off
@@ -209,7 +242,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             note.stringValue = "The menu bar icon is hidden. Open macscr again (Applications or Spotlight) to get back here."
             note.textColor = .secondaryLabelColor
         } else {
-            note.stringValue = "Double-click while capturing for the whole screen. Esc, right-click or \(Settings.shortcut.displayString) again cancels. Open macscr again any time to show this window."
+            note.stringValue = "Double-click for the whole screen. Tap empty space, Esc, right-click or \(Settings.shortcut.displayString) again to close. Open macscr again any time to show this window."
             note.textColor = .secondaryLabelColor
         }
     }
@@ -225,6 +258,14 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     @objc private func toggleLogin() { LoginItem.set(loginBox.state == .on) }
     @objc private func toggleIcon() { Settings.showMenuBarIcon = (iconBox.state == .on) }
     @objc private func toggleInsta() { Settings.instaSnap = (instaBox.state == .on) }
+    @objc private func modeChanged() {
+        Settings.selectionMode = modeControl.selectedSegment == 1 ? .freeform : .rectangle
+    }
+
+    @objc private func searchChanged() {
+        Settings.searchProvider = searchControl.selectedSegment == 1 ? .siri : .googleLens
+    }
+
     @objc private func toggleCopy() { Settings.copyToClipboard = (copyBox.state == .on) }
     @objc private func toggleSave() { Settings.saveToFolder = (saveBox.state == .on) }
 
