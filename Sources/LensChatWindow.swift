@@ -410,10 +410,61 @@ final class LensChatWindow: NSObject, NSWindowDelegate, WKNavigationDelegate {
         pollTimer?.invalidate()
         pollTimer = nil
 
-        // Send the picture again together with the question (doesn't depend on the old page).
-        pendingQuestion = question
+        // Send the picture again with the question plus a short summary of the conversation
+        // so far (Google Lens itself doesn't keep a thread).
+        let query = contextualQuery(for: question)
+        pendingQuestion = query
         followUpStep = 1
-        upload(question: question)
+        upload(question: query)
+    }
+
+    /// "Earlier: Q … A … | Q … A … — Now: question", kept short enough for Google.
+    private func contextualQuery(for question: String) -> String {
+        // Pair each question with the answer that followed it (the first answer is about the image itself).
+        var turns: [(question: String?, answer: String)] = []
+        var lastQuestion: String?
+        for message in messages.dropLast(2) {          // skip the new question and its loading bubble
+            switch message {
+            case .user(let q):
+                lastQuestion = q
+            case .google(let overview, _):
+                if let overview, !overview.isEmpty {
+                    turns.append((lastQuestion, Self.plainText(overview)))
+                }
+                lastQuestion = nil
+            default:
+                break
+            }
+        }
+        guard !turns.isEmpty else { return question }
+
+        let budget = 650
+        var parts: [String] = []
+        for turn in turns.reversed() {                  // newest first, until the budget is used
+            var part = ""
+            if let q = turn.question { part += "I asked \"\(q)\", " }
+            part += "you said: \"\(Self.clip(turn.answer, to: turn.question == nil ? 220 : 180))\""
+            if parts.joined(separator: " | ").count + part.count > budget { break }
+            parts.insert(part, at: 0)
+        }
+        guard !parts.isEmpty else { return question }
+        return "About this image. Earlier: " + parts.joined(separator: " | ") + ". Follow-up: " + question
+    }
+
+    private static func plainText(_ markdown: String) -> String {
+        var t = markdown
+        t = t.replacingOccurrences(of: #"\[([^\]]*)\]\([^)]*\)"#, with: "$1", options: .regularExpression)
+        t = t.replacingOccurrences(of: #"[*_`#>]+"#, with: "", options: .regularExpression)
+        t = t.replacingOccurrences(of: #"(?m)^\s*([-•]|\d+[.)])\s+"#, with: "", options: .regularExpression)
+        t = t.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        return t.trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func clip(_ text: String, to limit: Int) -> String {
+        guard text.count > limit else { return text }
+        let cut = text.prefix(limit)
+        let end = cut.lastIndex(of: " ") ?? cut.endIndex
+        return String(cut[..<end]) + "…"
     }
 
     /// Next way to ask the follow-up, if the previous one was rejected or ignored.
