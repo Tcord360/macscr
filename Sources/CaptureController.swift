@@ -1,5 +1,6 @@
 import Cocoa
 import QuartzCore
+import CoreImage
 import ScreenCaptureKit
 
 extension NSScreen {
@@ -110,6 +111,8 @@ final class CaptureController {
     private var searchArmed = false                              // ⌘ was held during this selection
 
     private var instaSnap = true
+    private var effects = true
+    private var committing = false
     private var freeform = false
     private var searchProvider = SearchProvider.googleLens
     private var confirmKey = Shortcut.defaultConfirm
@@ -159,6 +162,7 @@ final class CaptureController {
         }
 
         instaSnap = Settings.instaSnap
+        effects = Settings.overlayEffects
         freeform = Settings.selectionMode == .freeform
         searchProvider = Settings.searchProvider
         confirmKey = Settings.confirmKey
@@ -180,7 +184,7 @@ final class CaptureController {
             window.acceptsMouseMovedEvents = true
 
             let view = OverlayView(frame: NSRect(origin: .zero, size: screen.frame.size),
-                                   image: image, scale: screen.backingScaleFactor)
+                                   image: image, scale: screen.backingScaleFactor, effects: effects)
             window.contentView = view
             window.orderFrontRegardless()
             displays.append(Display(frame: screen.frame, scale: screen.backingScaleFactor,
@@ -202,6 +206,21 @@ final class CaptureController {
 
         detachCursor()
         render()
+        displays.forEach { $0.view.playIntro() }
+
+        // Frosted copies of each screen for the glass selection (made in the background).
+        if effects {
+            for d in displays {
+                let image = d.image
+                weak var view = d.view
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let blurred = GlassBlur.make(from: image)
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated { view?.setBlurredImage(blurred) }
+                    }
+                }
+            }
+        }
     }
 
     private func finish(with image: CGImage?, scale: CGFloat, search: Bool) {
@@ -291,7 +310,7 @@ final class CaptureController {
     // MARK: Events
 
     private func handle(_ event: NSEvent) {
-        guard !finished else { return }
+        guard !finished, !committing else { return }
         switch event.type {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged:
             move(by: event)
@@ -431,7 +450,18 @@ final class CaptureController {
         let d = displays[sel.index]
         let local = sel.shape.offsetBy(dx: -d.frame.minX, dy: -d.frame.minY)
         let search = searchArmed || commandHeld
-        finish(with: Self.crop(d.image, frameSize: d.frame.size, shape: local), scale: d.scale, search: search)
+        let cropped = Self.crop(d.image, frameSize: d.frame.size, shape: local)
+        guard effects else {
+            finish(with: cropped, scale: d.scale, search: search)
+            return
+        }
+        // Let the blur melt away first, then take the shot (the image is already frozen).
+        committing = true
+        render()
+        d.view.playReveal(duration: 0.3)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak self] in
+            MainActor.assumeIsolated { self?.finish(with: cropped, scale: d.scale, search: search) }
+        }
     }
 
     /// Crops the frozen screen to the selection. Freeform selections become a PNG
@@ -506,8 +536,9 @@ final class CaptureController {
             if let sel = selection, sel.index == i {
                 local = sel.shape.offsetBy(dx: -origin.x, dy: -origin.y)
             }
-            d.view.update(cursor: localCursor, selection: local, drawing: drawingLasso,
-                          searching: searching, hint: i == cursorIndex ? hint : nil)
+            d.view.update(cursor: committing ? nil : localCursor, selection: local, drawing: drawingLasso,
+                          frosted: dragging, searching: searching,
+                          hint: (i == cursorIndex && !committing) ? hint : nil)
         }
     }
 
@@ -541,7 +572,7 @@ final class OverlayWindow: NSWindow {
     override var canBecomeMain: Bool { true }
 }
 
-/// Rounded dark label with white text.
+/// Rounded translucent label with white text.
 final class PillLayer: CALayer {
     private let text = CATextLayer()
     private let fontSize: CGFloat
@@ -549,8 +580,10 @@ final class PillLayer: CALayer {
     init(fontSize: CGFloat, scale: CGFloat) {
         self.fontSize = fontSize
         super.init()
-        backgroundColor = NSColor.black.withAlphaComponent(0.75).cgColor
-        cornerRadius = 6
+        backgroundColor = NSColor.black.withAlphaComponent(0.55).cgColor
+        borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
+        borderWidth = 0.5
+        cornerRadius = 9
         contentsScale = scale
         text.contentsScale = scale
         text.alignmentMode = .center
@@ -572,7 +605,7 @@ final class PillLayer: CALayer {
             .font: font, .foregroundColor: NSColor.white,
         ])
         let size = attr.size()
-        let padX = fontSize * 0.7, padY = fontSize * 0.35
+        let padX = fontSize * 0.8, padY = fontSize * 0.4
         let pill = CGSize(width: ceil(size.width + 2 * padX), height: ceil(size.height + 2 * padY))
         text.string = attr
         text.frame = CGRect(x: padX, y: padY, width: ceil(size.width), height: ceil(size.height))
@@ -582,19 +615,72 @@ final class PillLayer: CALayer {
     }
 }
 
-/// Shows the frozen screen, dimmed, with the selection at full brightness and
-/// macscr's own crosshair pointer. Layer-based so it stays smooth.
+/// Frosted copy of a screen, used for the glass selection. Made off the main thread.
+enum GlassBlur {
+    static let context = CIContext(options: [.cacheIntermediates: false])
+
+    static func make(from image: CGImage) -> CGImage? {
+        let source = CIImage(cgImage: image)
+        let small = source.transformed(by: CGAffineTransform(scaleX: 0.25, y: 0.25))
+        let blurred = small.clampedToExtent()
+            .applyingGaussianBlur(sigma: 9)
+            .applyingFilter("CIColorControls", parameters: [
+                kCIInputSaturationKey: 1.3, kCIInputBrightnessKey: 0.05,
+            ])
+            .cropped(to: small.extent)
+        return context.createCGImage(blurred, from: small.extent)
+    }
+}
+
+/// Shows the frozen screen, dimmed, with the selection as a glass panel (or a
+/// plain outline when effects are off) and macscr's own crosshair pointer.
 final class OverlayView: NSView {
+    static let intelligenceColors: [CGColor] = [
+        NSColor(srgbRed: 0.74, green: 0.51, blue: 0.95, alpha: 1).cgColor,   // purple
+        NSColor(srgbRed: 0.96, green: 0.73, blue: 0.92, alpha: 1).cgColor,   // pink
+        NSColor(srgbRed: 0.55, green: 0.62, blue: 1.00, alpha: 1).cgColor,   // blue
+        NSColor(srgbRed: 1.00, green: 0.40, blue: 0.47, alpha: 1).cgColor,   // coral
+        NSColor(srgbRed: 1.00, green: 0.73, blue: 0.44, alpha: 1).cgColor,   // orange
+        NSColor(srgbRed: 0.78, green: 0.53, blue: 1.00, alpha: 1).cgColor,   // violet
+        NSColor(srgbRed: 0.74, green: 0.51, blue: 0.95, alpha: 1).cgColor,   // purple again (seamless)
+    ]
+
     private let scale: CGFloat
+    private let effects: Bool
+
     private let dimLayer = CAShapeLayer()
-    private let borderLayer = CAShapeLayer()
+    private let borderLayer = CAShapeLayer()          // plain style
     private let crossShadow = CAShapeLayer()
     private let cross = CAShapeLayer()
     private let sizeLabel: PillLayer
     private let hintLabel: PillLayer
 
-    init(frame: NSRect, image: CGImage, scale: CGFloat) {
+    // Glass selection
+    private let shadowLayer = CALayer()
+    private let shadowMask = CAShapeLayer()
+    private let glassGroup = CALayer()
+    private let glassMask = CAShapeLayer()
+    private let blurLayer = CALayer()
+    private let refractContainer = CALayer()
+    private let refractMask = CAShapeLayer()
+    private let refractLayer = CALayer()
+    private let sheenLayer = CAGradientLayer()
+    private let rimLayer = CAGradientLayer()
+    private let rimMask = CAShapeLayer()
+
+    // Apple Intelligence style edge glow
+    private let bezelContainer = CALayer()
+    private let bezelGradient = CAGradientLayer()
+    private let bezelMask = CAShapeLayer()
+
+    private var frosted = true
+    private var searchingState = false
+    private var rimSearching = false
+    private var revealing = false
+
+    init(frame: NSRect, image: CGImage, scale: CGFloat, effects: Bool) {
         self.scale = scale
+        self.effects = effects
         sizeLabel = PillLayer(fontSize: 11, scale: scale)
         hintLabel = PillLayer(fontSize: 13, scale: scale)
         super.init(frame: frame)
@@ -606,22 +692,27 @@ final class OverlayView: NSView {
         layer = root
         wantsLayer = true
 
+        dimLayer.frame = bounds
         dimLayer.fillRule = .evenOdd
         dimLayer.fillColor = NSColor.black.withAlphaComponent(0.45).cgColor
+        root.addSublayer(dimLayer)
+
+        if effects {
+            setUpBezel(in: root)
+            setUpGlass(in: root, image: image)
+        }
 
         borderLayer.fillColor = nil
         borderLayer.strokeColor = NSColor.white.cgColor
         borderLayer.lineWidth = 1
         borderLayer.lineJoin = .round
-
         crossShadow.fillColor = nil
         crossShadow.strokeColor = NSColor.black.withAlphaComponent(0.7).cgColor
         crossShadow.lineWidth = 3
         cross.fillColor = nil
         cross.strokeColor = NSColor.white.cgColor
         cross.lineWidth = 1
-
-        for l in [dimLayer, borderLayer, crossShadow, cross] as [CAShapeLayer] {
+        for l in [borderLayer, crossShadow, cross] as [CAShapeLayer] {
             l.frame = bounds
             l.contentsScale = scale
             root.addSublayer(l)
@@ -635,28 +726,237 @@ final class OverlayView: NSView {
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    func update(cursor: NSPoint?, selection: SelectionShape?, drawing: Bool, searching: Bool, hint: String?) {
+    private func setUpBezel(in root: CALayer) {
+        bezelContainer.frame = bounds
+        bezelContainer.opacity = 0
+
+        let side = hypot(bounds.width, bounds.height)
+        bezelGradient.type = .conic
+        bezelGradient.colors = Self.intelligenceColors
+        bezelGradient.startPoint = CGPoint(x: 0.5, y: 0.5)
+        bezelGradient.endPoint = CGPoint(x: 0.5, y: 1)
+        bezelGradient.frame = CGRect(x: (bounds.width - side) / 2, y: (bounds.height - side) / 2,
+                                     width: side, height: side)
+        bezelContainer.addSublayer(bezelGradient)
+
+        // A soft band along the screen edge (the shadow makes the glow).
+        bezelMask.frame = bounds
+        bezelMask.path = CGPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), cornerWidth: 12, cornerHeight: 12, transform: nil)
+        bezelMask.fillColor = nil
+        bezelMask.strokeColor = NSColor.black.cgColor
+        bezelMask.lineWidth = 4
+        bezelMask.shadowColor = NSColor.black.cgColor
+        bezelMask.shadowOpacity = 1
+        bezelMask.shadowRadius = 12
+        bezelMask.shadowOffset = .zero
+        bezelContainer.mask = bezelMask
+        root.addSublayer(bezelContainer)
+    }
+
+    private func setUpGlass(in root: CALayer, image: CGImage) {
+        shadowLayer.frame = bounds
+        shadowLayer.shadowColor = NSColor.black.cgColor
+        shadowLayer.shadowOpacity = 0.55
+        shadowLayer.shadowRadius = 22
+        shadowLayer.shadowOffset = CGSize(width: 0, height: -6)
+        shadowMask.frame = bounds
+        shadowMask.fillRule = .evenOdd
+        shadowLayer.mask = shadowMask
+        root.addSublayer(shadowLayer)
+
+        glassGroup.frame = bounds
+        glassMask.frame = bounds
+        glassGroup.mask = glassMask
+
+        blurLayer.frame = bounds
+        blurLayer.contentsGravity = .resize
+        glassGroup.addSublayer(blurLayer)
+
+        // Edge band showing the screen slightly magnified: looks like light bending at the glass edge.
+        refractContainer.frame = bounds
+        refractMask.frame = bounds
+        refractMask.fillColor = nil
+        refractMask.strokeColor = NSColor.black.cgColor
+        refractMask.lineWidth = 18
+        refractMask.shadowColor = NSColor.black.cgColor
+        refractMask.shadowOpacity = 1
+        refractMask.shadowRadius = 4
+        refractMask.shadowOffset = .zero
+        refractContainer.mask = refractMask
+        refractLayer.contents = image
+        refractLayer.contentsGravity = .resize
+        refractLayer.contentsScale = scale
+        refractContainer.addSublayer(refractLayer)
+        glassGroup.addSublayer(refractContainer)
+
+        sheenLayer.colors = [NSColor.white.withAlphaComponent(0.18).cgColor,
+                             NSColor.white.withAlphaComponent(0.04).cgColor,
+                             NSColor.white.withAlphaComponent(0.0).cgColor,
+                             NSColor.white.withAlphaComponent(0.07).cgColor]
+        sheenLayer.locations = [0, 0.3, 0.7, 1]
+        sheenLayer.startPoint = CGPoint(x: 0.5, y: 1)
+        sheenLayer.endPoint = CGPoint(x: 0.5, y: 0)
+        glassGroup.addSublayer(sheenLayer)
+        root.addSublayer(glassGroup)
+
+        rimMask.fillColor = nil
+        rimMask.strokeColor = NSColor.black.cgColor
+        rimMask.lineWidth = 1.6
+        rimLayer.mask = rimMask
+        setRim(searching: false)
+        root.addSublayer(rimLayer)
+
+        for l in [shadowLayer, glassGroup, rimLayer] { l.isHidden = true }
+    }
+
+    private func setRim(searching: Bool) {
+        if searching {
+            rimLayer.colors = Self.intelligenceColors
+            rimLayer.locations = nil
+            rimMask.lineWidth = 3
+        } else {
+            rimLayer.colors = [NSColor.white.withAlphaComponent(0.95).cgColor,
+                               NSColor.white.withAlphaComponent(0.3).cgColor,
+                               NSColor.white.withAlphaComponent(0.12).cgColor,
+                               NSColor.white.withAlphaComponent(0.6).cgColor]
+            rimLayer.locations = [0, 0.35, 0.65, 1]
+            rimMask.lineWidth = 1.6
+        }
+        rimLayer.startPoint = CGPoint(x: 0, y: 1)
+        rimLayer.endPoint = CGPoint(x: 1, y: 0)
+    }
+
+    func setBlurredImage(_ image: CGImage?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        blurLayer.contents = image
+        CATransaction.commit()
+    }
+
+    // MARK: Animations
+
+    private func fade(_ layer: CALayer, to value: Float, duration: CFTimeInterval) {
+        let from = layer.presentation()?.opacity ?? layer.opacity
+        layer.opacity = value
+        let anim = CABasicAnimation(keyPath: "opacity")
+        anim.fromValue = from
+        anim.toValue = value
+        anim.duration = duration
+        anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        layer.add(anim, forKey: "fade")
+    }
+
+    /// Screen darkens and (with effects) the rainbow edge glow sweeps in.
+    func playIntro() {
+        let dimIn = CABasicAnimation(keyPath: "opacity")
+        dimIn.fromValue = 0
+        dimIn.toValue = 1
+        dimIn.duration = 0.28
+        dimIn.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        dimLayer.add(dimIn, forKey: "intro")
+
+        guard effects else { return }
+        bezelContainer.opacity = 0.7
+        let glowIn = CAKeyframeAnimation(keyPath: "opacity")
+        glowIn.values = [0, 1, 0.7]
+        glowIn.keyTimes = [0, 0.3, 1]
+        glowIn.duration = 1.4
+        bezelContainer.add(glowIn, forKey: "intro")
+
+        bezelMask.lineWidth = 4
+        let swell = CAKeyframeAnimation(keyPath: "lineWidth")
+        swell.values = [2, 22, 4]
+        swell.keyTimes = [0, 0.3, 1]
+        swell.duration = 1.4
+        swell.timingFunctions = [CAMediaTimingFunction(name: .easeOut), CAMediaTimingFunction(name: .easeInEaseOut)]
+        bezelMask.add(swell, forKey: "intro")
+
+        let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+        spin.fromValue = 0
+        spin.toValue = -2 * Double.pi
+        spin.duration = 5
+        spin.repeatCount = .infinity
+        bezelGradient.add(spin, forKey: "spin")
+    }
+
+    /// The blur melts away to show the selection sharply.
+    func playReveal(duration: CFTimeInterval) {
+        guard effects else { return }
+        revealing = true
+        fade(blurLayer, to: 0, duration: duration)
+        fade(refractContainer, to: 0, duration: duration)
+        fade(bezelContainer, to: 0, duration: duration)
+        hintLabel.isHidden = true
+    }
+
+    // MARK: Update
+
+    private func glassPath(for shape: SelectionShape) -> CGPath {
+        switch shape {
+        case .rect(let r):
+            let radius = effects ? min(14, r.width / 2, r.height / 2) : 0
+            return CGPath(roundedRect: r, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        case .lasso:
+            return shape.path(closed: true)
+        }
+    }
+
+    func update(cursor: NSPoint?, selection: SelectionShape?, drawing: Bool,
+                frosted newFrosted: Bool, searching: Bool, hint: String?) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
         let dim = CGMutablePath()
         dim.addRect(bounds)
+        var hasSelection = false
         if let shape = selection, shape.bounds.width > 0 || shape.bounds.height > 0 {
-            dim.addPath(shape.path(closed: true))
-            if case .rect(let r) = shape {
-                borderLayer.path = CGPath(rect: r.insetBy(dx: -0.5, dy: -0.5), transform: nil)
-            } else {
-                borderLayer.path = shape.path(closed: !drawing)
-            }
-            borderLayer.strokeColor = searching ? NSColor.systemBlue.cgColor : NSColor.white.cgColor
-            borderLayer.lineWidth = searching ? 2 : 1
-            borderLayer.isHidden = false
+            hasSelection = true
+            let path = glassPath(for: shape)
+            dim.addPath(path)
+            let b = shape.bounds
 
-            let s = shape.bounds
-            if s.width >= 1 && s.height >= 1 {
-                let size = sizeLabel.setText("\(Int((s.width * scale).rounded())) × \(Int((s.height * scale).rounded()))")
-                var origin = CGPoint(x: s.minX, y: s.minY - size.height - 6)
-                if origin.y < 2 { origin.y = s.minY + 6 }
+            if effects {
+                for l in [shadowLayer, glassGroup, rimLayer] { l.isHidden = false }
+                shadowLayer.shadowPath = path
+                let outside = CGMutablePath()
+                outside.addRect(bounds)
+                outside.addPath(path)
+                shadowMask.path = outside
+                glassMask.path = path
+                refractMask.path = path
+
+                // Magnify the screen slightly around the selection's center.
+                let magnify = 1 + min(0.05, 10 / max(min(b.width, b.height), 1))
+                let c = CGPoint(x: b.midX, y: b.midY)
+                refractLayer.frame = CGRect(x: c.x * (1 - magnify), y: c.y * (1 - magnify),
+                                            width: bounds.width * magnify, height: bounds.height * magnify)
+                sheenLayer.frame = b
+
+                let rimFrame = b.insetBy(dx: -2, dy: -2)
+                rimLayer.frame = rimFrame
+                rimMask.frame = rimLayer.bounds
+                var shift = CGAffineTransform(translationX: -rimFrame.minX, y: -rimFrame.minY)
+                rimMask.path = path.copy(using: &shift)
+                if searching != rimSearching {
+                    rimSearching = searching
+                    setRim(searching: searching)
+                }
+                borderLayer.isHidden = true
+            } else {
+                if case .rect(let r) = shape {
+                    borderLayer.path = CGPath(rect: r.insetBy(dx: -0.5, dy: -0.5), transform: nil)
+                } else {
+                    borderLayer.path = shape.path(closed: !drawing)
+                }
+                borderLayer.strokeColor = searching ? NSColor.systemBlue.cgColor : NSColor.white.cgColor
+                borderLayer.lineWidth = searching ? 2 : 1
+                borderLayer.isHidden = false
+            }
+
+            if b.width >= 1 && b.height >= 1 {
+                let size = sizeLabel.setText("\(Int((b.width * scale).rounded())) × \(Int((b.height * scale).rounded()))")
+                var origin = CGPoint(x: b.minX, y: b.minY - size.height - 8)
+                if origin.y < 2 { origin.y = b.minY + 8 }
                 origin.x = min(max(origin.x, 2), bounds.maxX - size.width - 2)
                 sizeLabel.frame = CGRect(origin: origin, size: size)
             } else {
@@ -665,6 +965,7 @@ final class OverlayView: NSView {
         } else {
             borderLayer.isHidden = true
             sizeLabel.isHidden = true
+            if effects { for l in [shadowLayer, glassGroup, rimLayer] { l.isHidden = true } }
         }
         dimLayer.path = dim
 
@@ -684,7 +985,7 @@ final class OverlayView: NSView {
             crossShadow.isHidden = true
         }
 
-        if let hint {
+        if let hint, !revealing {
             let size = hintLabel.setText(hint)
             hintLabel.frame = CGRect(x: (bounds.width - size.width) / 2,
                                      y: bounds.maxY - size.height - 60,
@@ -694,5 +995,18 @@ final class OverlayView: NSView {
         }
 
         CATransaction.commit()
+
+        // Explicit animations (outside the no-animation transaction above).
+        guard effects, !revealing else { return }
+        if hasSelection && newFrosted != frosted {
+            frosted = newFrosted
+            let duration: CFTimeInterval = newFrosted ? 0.12 : 0.5
+            fade(blurLayer, to: newFrosted ? 1 : 0, duration: duration)
+            fade(refractContainer, to: newFrosted ? 1 : 0, duration: duration)
+        }
+        if searching != searchingState {
+            searchingState = searching
+            fade(bezelContainer, to: searching ? 1 : 0.7, duration: 0.25)
+        }
     }
 }
