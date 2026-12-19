@@ -18,59 +18,69 @@ enum VisualSearch {
 
 // MARK: - Google Lens
 
+/// Opens Google Lens with the image. The upload has to come from the browser
+/// itself (Lens ties results to the browser session that uploaded the image),
+/// so macscr writes a small local page that posts the image to Lens and opens it.
 @MainActor
 enum GoogleLens {
     static func search(_ image: CGImage) {
         guard let png = VisualSearch.pngData(image) else { return }
-        Task {
-            if let url = await upload(png) {
-                NSWorkspace.shared.open(url)
-            } else {
-                fallback(png)
-            }
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("macscr-lens", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let page = dir.appendingPathComponent("lens-\(UUID().uuidString).html")
+        let lang = (Locale.preferredLanguages.first ?? "en").replacingOccurrences(of: "\"", with: "")
+
+        let html = """
+        <!doctype html>
+        <html><head><meta charset="utf-8"><title>Google Lens · macscr</title>
+        <style>
+          body { margin: 0; height: 100vh; display: flex; flex-direction: column; align-items: center;
+                 justify-content: center; gap: 16px; background: #202124; color: #e8eaed;
+                 font: 15px -apple-system, system-ui, sans-serif; text-align: center; }
+          img { max-width: 60vw; max-height: 50vh; border-radius: 8px; }
+          button { font: inherit; padding: 8px 18px; border-radius: 18px; border: 0;
+                   background: #8ab4f8; color: #202124; cursor: pointer; }
+        </style></head>
+        <body>
+          <p id="msg">Opening Google Lens…</p>
+          <img id="preview" alt="">
+          <form id="f" method="POST" enctype="multipart/form-data">
+            <input type="file" name="encoded_image" id="file" hidden>
+            <button type="submit" id="go" hidden>Search with Google Lens</button>
+          </form>
+        <script>
+          const data = "\(png.base64EncodedString())";
+          const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
+          const blob = new Blob([bytes], { type: "image/png" });
+          document.getElementById("preview").src = URL.createObjectURL(blob);
+          const form = document.getElementById("f");
+          form.action = "https://lens.google.com/v3/upload?ep=ccm&hl=\(lang)&st=" + Date.now();
+          try {
+            const dt = new DataTransfer();
+            dt.items.add(new File([blob], "screenshot.png", { type: "image/png" }));
+            document.getElementById("file").files = dt.files;
+            form.submit();
+          } catch (e) {
+            document.getElementById("msg").textContent =
+              "Your browser didn't allow the automatic upload. Drag this image onto lens.google.com instead.";
+          }
+        </script>
+        </body></html>
+        """
+
+        do {
+            try html.write(to: page, atomically: true, encoding: .utf8)
+        } catch {
+            fallback(png)
+            return
         }
-    }
+        NSWorkspace.shared.open(page)
 
-    /// Uploads the image the same way lens.google.com does and returns the results page.
-    private static func upload(_ png: Data) async -> URL? {
-        let ms = Int(Date().timeIntervalSince1970 * 1000)
-        let lang = Locale.preferredLanguages.first ?? "en"
-        guard let endpoint = URL(string: "https://lens.google.com/v3/upload?hl=\(lang)&st=\(ms)") else { return nil }
-
-        let boundary = "macscr-\(UUID().uuidString)"
-        var body = Data()
-        body.append("--\(boundary)\r\n".data(using: .utf8)!)
-        body.append("Content-Disposition: form-data; name=\"encoded_image\"; filename=\"screenshot.png\"\r\n".data(using: .utf8)!)
-        body.append("Content-Type: image/png\r\n\r\n".data(using: .utf8)!)
-        body.append(png)
-        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
-
-        var request = URLRequest(url: endpoint)
-        request.httpMethod = "POST"
-        request.httpBody = body
-        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
-                         forHTTPHeaderField: "User-Agent")
-        request.timeoutInterval = 30
-
-        let session = URLSession(configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-        guard let (data, response) = try? await session.data(for: request),
-              let http = response as? HTTPURLResponse else { return nil }
-
-        // Normal case: Lens answers with a redirect to the results page.
-        if (300..<400).contains(http.statusCode),
-           let location = http.value(forHTTPHeaderField: "Location"),
-           let url = URL(string: location, relativeTo: endpoint)?.absoluteURL {
-            return url
+        // The page is only needed for a moment; tidy up later.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 120) {
+            try? FileManager.default.removeItem(at: page)
         }
-        // Otherwise look for a results link in the page.
-        if http.statusCode == 200, let html = String(data: data, encoding: .utf8),
-           let range = html.range(of: #"https://(lens|www)\.google\.[a-z.]+/search\?[^"'\s<>]*"#, options: .regularExpression) {
-            let link = html[range].replacingOccurrences(of: "&amp;", with: "&")
-            return URL(string: link)
-        }
-        return nil
     }
 
     private static func fallback(_ png: Data) {
@@ -83,16 +93,8 @@ enum GoogleLens {
         NSApp.activate()
         let alert = NSAlert()
         alert.messageText = "Paste the image into Google Lens"
-        alert.informativeText = "macscr couldn't send the image to Google Lens directly, so it's on your clipboard. Press ⌘V on the Google Lens page."
+        alert.informativeText = "macscr couldn't open Google Lens with the image directly, so it's on your clipboard. Press ⌘V on the Google Lens page."
         alert.runModal()
-    }
-
-    private final class NoRedirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-        func urlSession(_ session: URLSession, task: URLSessionTask,
-                        willPerformHTTPRedirection response: HTTPURLResponse,
-                        newRequest request: URLRequest) async -> URLRequest? {
-            nil
-        }
     }
 }
 
