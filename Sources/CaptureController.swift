@@ -207,6 +207,7 @@ final class CaptureController {
         detachCursor()
         render()
         displays.forEach { $0.view.playIntro() }
+        if effects { Haptics.ripple() }
 
         // Frosted copies of each screen for the glass selection (made in the background).
         if effects {
@@ -454,7 +455,8 @@ final class CaptureController {
             finish(with: cropped, scale: d.scale, search: search)
             return
         }
-        // Let the blur melt away first, then take the shot (the image is already frozen).
+        // Let the glass flatten first, then take the shot (the image is already frozen).
+        Haptics.tap()
         committing = true
         render()
         d.view.playReveal(duration: 0.3)
@@ -772,9 +774,21 @@ final class OverlayView: NSView {
     private let rimMask = CAShapeLayer()
 
     // Apple Intelligence style edge glow
-    private let bezelContainer = CALayer()
+    private let bezelOuter = CALayer()              // masked by the bottom-to-top reveal
+    private let bezelReveal = CAGradientLayer()
+    private let bezelContainer = CALayer()          // the colours, masked by the edge band
     private let bezelGradient = CAGradientLayer()
-    private let bezelMask = CAShapeLayer()
+    private let bezelSheen = CAGradientLayer()      // bright wave running around the edge
+    private let bezelMask = CALayer()
+    private let bandSharp = CAShapeLayer()
+    private let bandSoft = CAShapeLayer()
+
+    // Glass ripple that sweeps up the screen when the overlay opens
+    private let rippleGroup = CALayer()
+    private let rippleMask = CAGradientLayer()
+    private let rippleShine = CAGradientLayer()
+    private var rippleStrips: [(cell: CALayer, inner: CALayer)] = []
+    private var rippleTimer: Timer?
 
     private var lensRect: CGRect?
     private var lensStrength: CGFloat = 1
@@ -807,6 +821,10 @@ final class OverlayView: NSView {
             bgBlurMask.fillRule = .evenOdd
             bgBlurLayer.mask = bgBlurMask
             root.addSublayer(bgBlurLayer)
+        }
+
+        if effects {
+            setUpRipple(in: root, image: image)
         }
 
         dimLayer.frame = bounds
@@ -844,29 +862,140 @@ final class OverlayView: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     private func setUpBezel(in root: CALayer) {
+        bezelOuter.frame = bounds
+        bezelOuter.opacity = 0
         bezelContainer.frame = bounds
-        bezelContainer.opacity = 0
+        bezelContainer.opacity = 0.85
 
         let side = hypot(bounds.width, bounds.height)
+        let square = CGRect(x: (bounds.width - side) / 2, y: (bounds.height - side) / 2, width: side, height: side)
         bezelGradient.type = .conic
         bezelGradient.colors = Self.intelligenceColors
         bezelGradient.startPoint = CGPoint(x: 0.5, y: 0.5)
         bezelGradient.endPoint = CGPoint(x: 0.5, y: 1)
-        bezelGradient.frame = CGRect(x: (bounds.width - side) / 2, y: (bounds.height - side) / 2,
-                                     width: side, height: side)
+        bezelGradient.frame = square
         bezelContainer.addSublayer(bezelGradient)
 
+        let clear = NSColor.white.withAlphaComponent(0).cgColor
+        bezelSheen.type = .conic
+        bezelSheen.colors = [clear, clear, NSColor.white.withAlphaComponent(0.85).cgColor, clear, clear,
+                             clear, NSColor.white.withAlphaComponent(0.5).cgColor, clear, clear]
+        bezelSheen.locations = [0, 0.18, 0.24, 0.30, 0.5, 0.68, 0.74, 0.80, 1]
+        bezelSheen.startPoint = CGPoint(x: 0.5, y: 0.5)
+        bezelSheen.endPoint = CGPoint(x: 0.5, y: 1)
+        bezelSheen.frame = square
+        bezelContainer.addSublayer(bezelSheen)
+
+        // The band hugs the very edge of the screen with square corners, so the corners fill too.
+        let edge = CGPath(rect: bounds, transform: nil)
+        for (band, width, blur) in [(bandSoft, CGFloat(34), CGFloat(30)), (bandSharp, CGFloat(8), CGFloat(4))] {
+            band.frame = bounds
+            band.path = edge
+            band.fillColor = nil
+            band.strokeColor = NSColor.black.cgColor
+            band.lineWidth = width
+            band.lineJoin = .miter
+            band.shadowColor = NSColor.black.cgColor
+            band.shadowOpacity = 1
+            band.shadowRadius = blur
+            band.shadowOffset = .zero
+            bezelMask.addSublayer(band)
+        }
+        bandSoft.opacity = 0.8
         bezelMask.frame = bounds
-        bezelMask.path = CGPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), cornerWidth: 12, cornerHeight: 12, transform: nil)
-        bezelMask.fillColor = nil
-        bezelMask.strokeColor = NSColor.black.cgColor
-        bezelMask.lineWidth = 4
-        bezelMask.shadowColor = NSColor.black.cgColor
-        bezelMask.shadowOpacity = 1
-        bezelMask.shadowRadius = 12
-        bezelMask.shadowOffset = .zero
         bezelContainer.mask = bezelMask
-        root.addSublayer(bezelContainer)
+        bezelOuter.addSublayer(bezelContainer)
+
+        // Wipe that reveals the glow from the bottom of the screen upward.
+        let h = bounds.height
+        bezelReveal.frame = CGRect(x: 0, y: -2 * h, width: bounds.width, height: 2 * h)
+        bezelReveal.colors = [NSColor.black.cgColor, NSColor.black.cgColor, clear, clear]
+        bezelReveal.locations = [0, 0.55, 0.78, 1]
+        bezelReveal.startPoint = CGPoint(x: 0.5, y: 0)
+        bezelReveal.endPoint = CGPoint(x: 0.5, y: 1)
+        bezelOuter.mask = bezelReveal
+        root.addSublayer(bezelOuter)
+    }
+
+    private func setUpRipple(in root: CALayer, image: CGImage) {
+        rippleGroup.frame = bounds
+        rippleGroup.isHidden = true
+        let clear = NSColor.black.withAlphaComponent(0).cgColor
+        rippleMask.colors = [clear, NSColor.black.cgColor, NSColor.black.cgColor, clear]
+        rippleMask.locations = [0, 0.3, 0.7, 1]
+        rippleMask.startPoint = CGPoint(x: 0.5, y: 0)
+        rippleMask.endPoint = CGPoint(x: 0.5, y: 1)
+        rippleGroup.mask = rippleMask
+        for _ in 0..<44 {
+            let cell = CALayer()
+            cell.masksToBounds = true
+            let inner = CALayer()
+            inner.contents = image
+            inner.contentsGravity = .resize
+            inner.contentsScale = scale
+            cell.addSublayer(inner)
+            rippleGroup.addSublayer(cell)
+            rippleStrips.append((cell, inner))
+        }
+        let shine = NSColor.white.withAlphaComponent(0).cgColor
+        rippleShine.colors = [shine, NSColor.white.withAlphaComponent(0.16).cgColor, shine]
+        rippleShine.startPoint = CGPoint(x: 0.5, y: 0)
+        rippleShine.endPoint = CGPoint(x: 0.5, y: 1)
+        rippleGroup.addSublayer(rippleShine)
+        root.addSublayer(rippleGroup)
+    }
+
+    /// A glass-like wave that travels from the bottom of the screen to the top,
+    /// bending the content as it passes.
+    private func runRipple(duration: TimeInterval) {
+        rippleGroup.isHidden = false
+        rippleTimer?.invalidate()
+        let began = CACurrentMediaTime()
+        rippleTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self else { timer.invalidate(); return }
+                let t = min(1, (CACurrentMediaTime() - began) / duration)
+                self.layoutRipple(progress: CGFloat(t))
+                if t >= 1 {
+                    timer.invalidate()
+                    self.rippleGroup.isHidden = true
+                }
+            }
+        }
+    }
+
+    private func layoutRipple(progress t: CGFloat) {
+        let w = bounds.width, h = bounds.height
+        let band = min(h * 0.5, 460)
+        let eased = 1 - pow(1 - t, 2.2)                         // fast start, gentle finish
+        let center = -band / 2 + (h + band) * eased           // y grows upward
+        let amplitude = 16 * (1 - 0.6 * t)
+        let wavelength = band / 3
+        let spread = band * 0.28
+        func shift(_ y: CGFloat) -> CGFloat {
+            let u = y - center
+            return amplitude * exp(-(u * u) / (2 * spread * spread)) * sin(u / wavelength * 2 * .pi)
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let top = center + band / 2, bottom = center - band / 2
+        let n = rippleStrips.count
+        let stripH = band / CGFloat(n)
+        for (i, strip) in rippleStrips.enumerated() {
+            let y0 = bottom + CGFloat(i) * stripH, y1 = y0 + stripH
+            let s0 = y0 - shift(y0), s1 = y1 - shift(y1)
+            guard s1 - s0 > 0.01 else { strip.cell.isHidden = true; continue }
+            strip.cell.isHidden = false
+            let frame = CGRect(x: 0, y: y0 - 0.3, width: w, height: stripH + 0.6)
+            strip.cell.frame = frame
+            let sy = stripH / (s1 - s0)
+            strip.inner.frame = CGRect(x: 0, y: y0 - s0 * sy - frame.minY, width: w, height: h * sy)
+        }
+        rippleMask.frame = CGRect(x: 0, y: bottom, width: w, height: top - bottom)
+        rippleShine.frame = CGRect(x: 0, y: center - 50, width: w, height: 100)
+        rippleShine.opacity = Float(1 - t)
+        CATransaction.commit()
     }
 
     private func setUpGlass(in root: CALayer) {
@@ -963,27 +1092,60 @@ final class OverlayView: NSView {
         guard effects else { return }
         bgBlurLayer.add(dimIn, forKey: "intro")
 
-        bezelContainer.opacity = 0.7
-        let glowIn = CAKeyframeAnimation(keyPath: "opacity")
-        glowIn.values = [0, 1, 0.7]
-        glowIn.keyTimes = [0, 0.3, 1]
-        glowIn.duration = 1.4
-        bezelContainer.add(glowIn, forKey: "intro")
+        // Glow rises from the bottom of the screen…
+        bezelOuter.opacity = 1
+        let fadeIn = CABasicAnimation(keyPath: "opacity")
+        fadeIn.fromValue = 0
+        fadeIn.toValue = 1
+        fadeIn.duration = 0.25
+        bezelOuter.add(fadeIn, forKey: "intro")
 
-        bezelMask.lineWidth = 4
-        let swell = CAKeyframeAnimation(keyPath: "lineWidth")
-        swell.values = [2, 22, 4]
-        swell.keyTimes = [0, 0.3, 1]
-        swell.duration = 1.4
-        swell.timingFunctions = [CAMediaTimingFunction(name: .easeOut), CAMediaTimingFunction(name: .easeInEaseOut)]
-        bezelMask.add(swell, forKey: "intro")
+        let h = bounds.height
+        bezelReveal.position = CGPoint(x: bounds.midX, y: h)
+        let wipe = CABasicAnimation(keyPath: "position.y")
+        wipe.fromValue = -h
+        wipe.toValue = h
+        wipe.duration = 1.0
+        wipe.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.25, 1)
+        bezelReveal.add(wipe, forKey: "intro")
 
+        // …swells, then settles…
+        for (band, values) in [(bandSoft, [10.0, 70.0, 34.0]), (bandSharp, [2.0, 16.0, 8.0])] {
+            let swell = CAKeyframeAnimation(keyPath: "lineWidth")
+            swell.values = values
+            swell.keyTimes = [0, 0.35, 1]
+            swell.duration = 1.5
+            swell.timingFunctions = [CAMediaTimingFunction(name: .easeOut), CAMediaTimingFunction(name: .easeInEaseOut)]
+            band.add(swell, forKey: "intro")
+        }
+
+        // …and keeps flowing: colours turn, a bright wave runs around, the glow breathes.
         let spin = CABasicAnimation(keyPath: "transform.rotation.z")
         spin.fromValue = 0
         spin.toValue = -2 * Double.pi
-        spin.duration = 5
+        spin.duration = 6
         spin.repeatCount = .infinity
         bezelGradient.add(spin, forKey: "spin")
+
+        let wave = CABasicAnimation(keyPath: "transform.rotation.z")
+        wave.fromValue = 0
+        wave.toValue = 2 * Double.pi
+        wave.duration = 3.2
+        wave.repeatCount = .infinity
+        bezelSheen.add(wave, forKey: "wave")
+
+        let breathe = CABasicAnimation(keyPath: "opacity")
+        breathe.fromValue = 0.8
+        breathe.toValue = 0.45
+        breathe.duration = 1.6
+        breathe.autoreverses = true
+        breathe.repeatCount = .infinity
+        breathe.beginTime = CACurrentMediaTime() + 1.5
+        breathe.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        bandSoft.add(breathe, forKey: "breathe")
+
+        // Glass ripple sweeping up the screen with it.
+        runRipple(duration: 1.1)
     }
 
     /// Animates the edge bending in (1) or flattening out (0).
@@ -1021,7 +1183,7 @@ final class OverlayView: NSView {
         guard effects else { return }
         revealing = true
         animateLens(to: 0, duration: duration)
-        fade(bezelContainer, to: 0, duration: duration)
+        fade(bezelOuter, to: 0, duration: duration)
         hintLabel.isHidden = true
     }
 
@@ -1138,7 +1300,25 @@ final class OverlayView: NSView {
         }
         if searching != searchingState {
             searchingState = searching
-            fade(bezelContainer, to: searching ? 1 : 0.7, duration: 0.25)
+            fade(bezelContainer, to: searching ? 1 : 0.85, duration: 0.25)
         }
+    }
+}
+
+/// Soft trackpad taps (Force Touch trackpads only, and only felt while touching it).
+@MainActor
+enum Haptics {
+    /// A few light pulses that follow the glass wave rising up the screen.
+    static func ripple() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+        for delay in [0.16, 0.34, 0.56] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+            }
+        }
+    }
+
+    static func tap() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
     }
 }
