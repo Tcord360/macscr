@@ -25,11 +25,17 @@ enum LensBrowser {
         return WKWebView(frame: NSRect(x: 0, y: 0, width: 440, height: 600), configuration: config)
     }
 
-    /// Start WebKit while the overlay is open, so a search opens faster.
+    /// Start WebKit while the overlay is open and open the connections to Google
+    /// ahead of time, so a search starts uploading immediately.
     static func prewarm() {
         guard spare == nil else { return }
         let webView = makeWebView()
-        webView.loadHTMLString("", baseURL: nil)
+        let hosts = ["https://lens.google.com", "https://www.google.com", "https://www.gstatic.com",
+                     "https://fonts.gstatic.com", "https://encrypted-tbn0.gstatic.com"]
+        let links = hosts.map { "<link rel=\"preconnect\" href=\"\($0)\" crossorigin><link rel=\"dns-prefetch\" href=\"\($0)\">" }
+            .joined()
+        webView.loadHTMLString("<!doctype html><html><head>\(links)</head><body></body></html>",
+                               baseURL: URL(string: "https://lens.google.com/"))
         spare = webView
     }
 

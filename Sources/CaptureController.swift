@@ -138,17 +138,25 @@ final class CaptureController {
             return
         }
 
+        // Get the search ready while you select, so ⌘-release opens results right away.
+        switch Settings.searchProvider {
+        case .googleLens: LensBrowser.prewarm()
+        case .siri: LookUpPanel.prewarm()
+        }
+
         let shots: [(NSScreen, CGImage)]
         do {
             shots = try await Self.captureAllScreens()
         } catch {
             LensBrowser.discardPrewarmed()
+            LookUpPanel.discardPrewarmed()
             showPermissionAlert()
             onFinish?()
             return
         }
         guard !shots.isEmpty, !cancelRequested else {
             LensBrowser.discardPrewarmed()
+            LookUpPanel.discardPrewarmed()
             onFinish?()
             return
         }
@@ -218,10 +226,10 @@ final class CaptureController {
         reattachCursor()
         displays.forEach { $0.window.orderOut(nil) }
         displays.removeAll()
-        let lensSearch = image != nil && search && searchProvider == .googleLens
-        if !lensSearch {
-            LensBrowser.discardPrewarmed()      // no Lens window coming: free WebKit right away
-        }
+        // Free whatever was warmed up but won't be used.
+        let searching = image != nil && search
+        if !(searching && searchProvider == .googleLens) { LensBrowser.discardPrewarmed() }
+        if !(searching && searchProvider == .siri) { LookUpPanel.discardPrewarmed() }
         if let image {
             if search {
                 VisualSearch.run(image, scale: scale)
@@ -307,10 +315,6 @@ final class CaptureController {
             keyDown(event)
         case .flagsChanged:
             commandHeld = event.modifierFlags.contains(.command)
-            // Start the tiny Lens browser only once a search looks likely (⌘ pressed).
-            if commandHeld && searchProvider == .googleLens {
-                LensBrowser.prewarm()
-            }
             render()
         default:
             break

@@ -108,6 +108,25 @@ enum GoogleLens {
 @MainActor
 final class LookUpPanel: NSObject, NSWindowDelegate {
     private static var openPanels: [LookUpPanel] = []
+    private static var spareAnalyzer: ImageAnalyzer?
+
+    /// Create the image analyser while the overlay is open, so Visual Look Up starts faster.
+    static func prewarm() {
+        guard spareAnalyzer == nil, ImageAnalyzer.isSupported else { return }
+        spareAnalyzer = ImageAnalyzer()
+    }
+
+    static func discardPrewarmed() {
+        spareAnalyzer = nil
+    }
+
+    private static func takeAnalyzer() -> ImageAnalyzer {
+        if let a = spareAnalyzer {
+            spareAnalyzer = nil
+            return a
+        }
+        return ImageAnalyzer()
+    }
 
     private let image: CGImage
     private let window: NSWindow
@@ -211,7 +230,7 @@ final class LookUpPanel: NSObject, NSWindowDelegate {
         }
         Task {
             do {
-                let analyzer = ImageAnalyzer()
+                let analyzer = LookUpPanel.takeAnalyzer()
                 let config = ImageAnalyzer.Configuration([.text, .machineReadableCode, .visualLookUp])
                 let analysis = try await analyzer.analyze(image, orientation: .up, configuration: config)
                 overlay.analysis = analysis
