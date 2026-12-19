@@ -40,18 +40,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
-        if !CGPreflightScreenCaptureAccess() {
-            CGRequestScreenCaptureAccess()
-        }
+        let justUpdated = CommandLine.arguments.contains("--updated")
 
-        if CommandLine.arguments.contains("--updated") {
-            // Just restarted after an update.
+        if !ScreenPermission.isGranted {
+            // Our own explanation instead of macOS's prompt (one popup, even after an update).
+            ScreenPermission.showAlert(updatedTo: justUpdated ? Updater.shared.displayVersion : nil)
+        } else if justUpdated {
             NSApp.activate()
             let alert = NSAlert()
             alert.messageText = "macscr was updated"
             alert.informativeText = "You're now on \(Updater.shared.displayVersion). Your settings were kept."
             alert.runModal()
-        } else if !launchedAsLoginItem() {
+        }
+
+        if !justUpdated && !launchedAsLoginItem() {
             // Opening the app yourself shows Settings; starting at login stays quiet.
             openSettings()
         }

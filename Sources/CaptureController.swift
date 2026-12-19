@@ -57,6 +57,12 @@ final class CaptureController {
     }
 
     func start() async {
+        guard ScreenPermission.isGranted else {
+            ScreenPermission.showAlert()
+            onFinish?()
+            return
+        }
+
         let shots: [(NSScreen, CGImage)]
         do {
             shots = try await Self.captureAllScreens()
@@ -341,16 +347,7 @@ final class CaptureController {
     }
 
     private func showPermissionAlert() {
-        NSApp.activate()
-        let alert = NSAlert()
-        alert.messageText = "macscr needs Screen Recording permission"
-        alert.informativeText = "Open System Settings → Privacy & Security → Screen & System Audio Recording, turn on macscr, then quit and reopen macscr."
-        alert.addButton(withTitle: "Open System Settings")
-        alert.addButton(withTitle: "Cancel")
-        if alert.runModal() == .alertFirstButtonReturn,
-           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-            NSWorkspace.shared.open(url)
-        }
+        ScreenPermission.showAlert()
     }
 }
 
