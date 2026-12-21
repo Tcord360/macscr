@@ -240,17 +240,17 @@ final class CaptureController {
 
     // MARK: Pointer handling
 
-    /// The real pointer is hidden while capturing and macscr draws the crosshair exactly
-    /// where it is. Hot corners are not blocked: the pointer moves freely.
+    /// While capturing, the real pointer itself is shown as the system crosshair.
+    /// Hot corners are not blocked: the pointer moves freely.
     private func detachCursor() {
-        BackgroundCursor.hide()
+        BackgroundCursor.showCrosshair()
         cursorDetached = true
     }
 
     private func reattachCursor() {
         guard cursorDetached else { return }
         cursorDetached = false
-        BackgroundCursor.show()
+        BackgroundCursor.restore()
     }
 
     private func index(containing p: NSPoint) -> Int? {
@@ -301,6 +301,7 @@ final class CaptureController {
     }
 
     private func move(by event: NSEvent) {
+        if cursorDetached { NSCursor.crosshair.set() }   // keep it a crosshair if anything reset it
         // The crosshair sits exactly on the real (hidden) pointer.
         var p = NSEvent.mouseLocation
 
@@ -626,13 +627,16 @@ final class OverlayView: NSView {
     private let cursorSize: NSSize
     private let sizeLabel: PillLayer
     private let hintLabel: PillLayer
+    /// The real pointer is shown as the system crosshair, so the drawn copy stays off
+    /// (two pointers on screen otherwise).
+    var drawsCursor = false
 
     init(frame: NSRect, image: CGImage, scale: CGFloat) {
         self.scale = scale
         sizeLabel = PillLayer(fontSize: 11, scale: scale)
         hintLabel = PillLayer(fontSize: 13, scale: scale)
 
-        // macOS's own crosshair pointer, drawn where the hidden real pointer is.
+        // macOS's own crosshair image (only drawn if drawsCursor is on).
         let crosshair = NSCursor.crosshair
         cursorHotSpot = crosshair.hotSpot
         cursorSize = crosshair.image.size
@@ -679,6 +683,17 @@ final class OverlayView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     override var acceptsFirstResponder: Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: .zero,
+                                       options: [.cursorUpdate, .activeAlways, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+    }
+
+    override func cursorUpdate(with event: NSEvent) { NSCursor.crosshair.set() }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .crosshair) }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     /// The screen fades to dark instead of switching at once.
@@ -735,7 +750,7 @@ final class OverlayView: NSView {
             // hotSpot is measured from the image's top-left; layers measure from the bottom-left.
             cursorLayer.position = CGPoint(x: (c.x - cursorHotSpot.x).rounded(),
                                            y: (c.y - (cursorSize.height - cursorHotSpot.y)).rounded())
-            cursorLayer.isHidden = false
+            cursorLayer.isHidden = !drawsCursor
         } else {
             cursorLayer.isHidden = true
         }
@@ -753,9 +768,9 @@ final class OverlayView: NSView {
     }
 }
 
-/// Hides the pointer even though macscr isn't the active app (the overlay doesn't
-/// activate it). Uses the window server setting that lets a background app hide the
-/// cursor; without it macOS only honours hide requests from the frontmost app.
+/// Lets macscr change the pointer even though it isn't the active app (the overlay
+/// doesn't activate it). Uses the window server setting that lets a background app set
+/// the cursor; without it macOS only honours cursor changes from the frontmost app.
 @MainActor
 enum BackgroundCursor {
     private typealias ConnectionID = UInt32
@@ -763,7 +778,7 @@ enum BackgroundCursor {
     private typealias SetProperty = @convention(c) (ConnectionID, ConnectionID, CFString, CFTypeRef) -> Int32
 
     private static var prepared = false
-    private static var hidden = false
+    private static var active = false
 
     private static func prepare() {
         guard !prepared else { return }
@@ -776,16 +791,16 @@ enum BackgroundCursor {
                                                         "SetsCursorInBackground" as CFString, kCFBooleanTrue)
     }
 
-    static func hide() {
-        guard !hidden else { return }
+    static func showCrosshair() {
+        guard !active else { return }
         prepare()
-        CGDisplayHideCursor(CGMainDisplayID())
-        hidden = true
+        NSCursor.crosshair.set()
+        active = true
     }
 
-    static func show() {
-        guard hidden else { return }
-        CGDisplayShowCursor(CGMainDisplayID())
-        hidden = false
+    static func restore() {
+        guard active else { return }
+        NSCursor.arrow.set()
+        active = false
     }
 }
