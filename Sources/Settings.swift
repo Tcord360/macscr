@@ -87,7 +87,7 @@ enum Settings {
     static let didChange = Notification.Name("MacscrSettingsDidChange")
     static let recordingStateChanged = Notification.Name("MacscrRecordingStateChanged")
 
-    private static let defaults = UserDefaults.standard
+    private static var defaults: UserDefaults { AppDefaults.store }
 
     static func registerDefaults() {
         defaults.register(defaults: [

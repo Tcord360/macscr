@@ -47,3 +47,10 @@ Download `macscr-app.zip` or `macscr.dmg` from the latest
 ```
 
 Every push to `main` is also built by GitHub Actions on a macOS runner.
+
+## MacMod's plug-in
+
+macscr is also one of the tools in [MacMod's](https://github.com/Tcord360/MacMods), as **Screenshots**.
+Every push to `main` builds the plug-in (`macmod/build_module.sh`) and publishes it to the `macmod`
+release; MacMod's update button installs it from there, without updating MacMod's itself.
+The plug-in and the app share their settings.

@@ -3,6 +3,7 @@ name: Build macscr
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -55,7 +56,33 @@ jobs:
           name: macscr
           path: dist/
 
+      # MacMod's plug-in: the same app as a module of MacMod's (github.com/Tcord360/MacMods).
+      # MacMod's update button reads module.json from the "macmod" release.
+      - name: Build MacMod's plug-in
+        run: |
+          chmod +x macmod/build_module.sh
+          ./macmod/build_module.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macmod-plugin
+          path: |
+            build/macmod/*.macmod.zip
+            build/macmod/module.json
+
+      - name: Publish MacMod's plug-in to the "macmod" release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete macmod --repo "${{ github.repository }}" --yes --cleanup-tag || true
+          gh release create macmod build/macmod/*.macmod.zip build/macmod/module.json \
+            --repo "${{ github.repository }}" --latest=false \
+            --title "MacMod's plug-in (build ${{ github.run_number }})" \
+            --notes "The MacMod's plug-in version of this app, built from ${GITHUB_SHA::7}. MacMod's installs it by itself from its update button."
+
       - name: Publish GitHub release (used by Check for Updates)
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -67,6 +94,7 @@ jobs:
             --latest
 
       - name: Publish to the builds branch
+        if: github.ref == 'refs/heads/main'
         run: |
           SHA=$(git rev-parse --short HEAD)
           cd dist
