@@ -280,31 +280,65 @@ final class CaptureController {
 
     /// The app you were in, given focus back when the overlay closes.
     private var previousApp: NSRunningApplication?
-    /// macscr's own windows (like Settings), tucked away so activating doesn't raise them.
-    private var tuckedWindows: [NSWindow] = []
+    /// A window of macscr (like Settings) tucked away so activating doesn't raise it, and
+    /// the window that was right above it, so it goes back to exactly the same place.
+    private struct Tucked {
+        let window: NSWindow
+        let above: Int?          // window number of whatever was directly in front of it
+        let wasKey: Bool
+        let depth: Int           // position front-to-back
+    }
+    private var tucked: [Tucked] = []
 
     private func activateForCapture() {
         let front = NSWorkspace.shared.frontmostApplication
         if let front, front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
             previousApp = front
         }
-        tuckedWindows = NSApp.windows.filter { $0.isVisible && !($0 is OverlayWindow) && $0.level == .normal }
-        tuckedWindows.forEach { $0.orderOut(nil) }
+        // Front-to-back list of ordinary on-screen windows of every app.
+        let order: [Int] = ((CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                        kCGNullWindowID) as? [[String: Any]]) ?? [])
+            .filter { ($0[kCGWindowLayer as String] as? Int) == 0 }
+            .compactMap { $0[kCGWindowNumber as String] as? Int }
+        let ours = NSApp.windows.filter { $0.isVisible && !($0 is OverlayWindow) && $0.level == .normal }
+        tucked = ours.map { w in
+            let above = order.firstIndex(of: w.windowNumber).flatMap { $0 > 0 ? order[$0 - 1] : nil }
+            return Tucked(window: w, above: above, wasKey: w.isKeyWindow,
+                          depth: order.firstIndex(of: w.windowNumber) ?? Int.max)
+        }
+        ours.forEach { $0.orderOut(nil) }
         NSApp.activate()
     }
 
     private func returnFocus(openingResults: Bool) {
-        // Put Settings etc. back where they were, behind the app you were using.
-        tuckedWindows.forEach { $0.orderBack(nil) }
-        tuckedWindows = []
+        let tucked = self.tucked
+        self.tucked = []
+        let app = previousApp
+        previousApp = nil
         if openingResults {
             // The results window keeps macscr active; focus goes back when it closes.
-            if let app = previousApp { FocusReturn.remember(app) }
-        } else if let app = previousApp, !app.isTerminated {
+            if let app { FocusReturn.remember(app) }
+        } else if let app, !app.isTerminated {
             NSApp.yieldActivation(to: app)
             app.activate(options: [])
         }
-        previousApp = nil
+        guard !tucked.isEmpty else { return }
+        // Put Settings etc. back in their old place once the other app has come forward.
+        DispatchQueue.main.asyncAfter(deadline: .now() + (app == nil ? 0 : 0.25)) {
+            // Front to back, so a window that was behind another of ours goes back below it.
+            for t in tucked.sorted(by: { $0.depth < $1.depth }) {
+                let onScreen = ((CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
+                                 as? [[String: Any]]) ?? []).compactMap { $0[kCGWindowNumber as String] as? Int }
+                if let above = t.above, onScreen.contains(above) {
+                    t.window.order(.below, relativeTo: above)
+                } else {
+                    t.window.orderFrontRegardless()      // it was the front-most window
+                }
+            }
+            if app == nil || openingResults {
+                tucked.first(where: { $0.wasKey })?.window.makeKey()
+            }
+        }
     }
 
     private func index(containing p: NSPoint) -> Int? {
