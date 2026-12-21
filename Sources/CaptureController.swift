@@ -67,9 +67,8 @@ enum SelectionShape {
 /// Freezes every screen (by grabbing a still of each one), dims it, and lets
 /// the user drag out a selection.
 ///
-/// Hot corners: while capturing, the real pointer is detached from the mouse
-/// and hidden, so it stays where it was and can never reach a screen corner.
-/// macscr draws its own crosshair and moves it from the mouse/trackpad deltas.
+/// While capturing, the real pointer is hidden and macscr draws the crosshair
+/// exactly where it is.
 @MainActor
 final class CaptureController {
     var onFinish: (() -> Void)?
@@ -196,7 +195,6 @@ final class CaptureController {
                                     image: image, window: window, view: view))
         }
 
-        // Events go to the window under the real pointer, which won't move from now on.
         let keyWindow = displays[index(containing: cursor) ?? 0].window
         keyWindow.makeKeyAndOrderFront(nil)
         keyWindow.makeFirstResponder(keyWindow.contentView)
@@ -242,78 +240,17 @@ final class CaptureController {
 
     // MARK: Pointer handling
 
-    /// Where the hidden real pointer is kept (global CG coordinates, origin top-left).
-    private var pointerAnchor: CGPoint = .zero
-    private var lastPointer: CGPoint = .zero
-    private var preParkPointer: CGPoint?
-    private let parkRadius: CGFloat = 100
-
+    /// The real pointer is hidden while capturing and macscr draws the crosshair exactly
+    /// where it is. Hot corners are not blocked: the pointer moves freely.
     private func detachCursor() {
         BackgroundCursor.hide()
-        CGEventSource(stateID: .combinedSessionState)?.localEventsSuppressionInterval = 0
-        let f = displays[currentIndex(for: cursor)].frame
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-        pointerAnchor = CGPoint(x: f.midX.rounded(), y: (primaryHeight - f.midY).rounded())
-        CGWarpMouseCursorPosition(pointerAnchor)
-        lastPointer = pointerAnchor
-        preParkPointer = nil
         cursorDetached = true
-    }
-
-    /// How far the mouse moved for this event, measured from the real (hidden) pointer.
-    /// The pointer is moved back to the middle of the screen whenever it drifts more than
-    /// `parkRadius` away, so it can never reach a screen corner (no hot corners).
-    private func pointerDelta(for event: NSEvent) -> CGVector {
-        guard cursorDetached, let loc = event.cgEvent?.location else {
-            return CGVector(dx: event.deltaX, dy: event.deltaY)
-        }
-        var delta: CGVector
-        if let pre = preParkPointer,
-           hypot(loc.x - pre.x, loc.y - pre.y) < hypot(loc.x - pointerAnchor.x, loc.y - pointerAnchor.y) {
-            // An event from before the pointer was moved back: measure from where it was then.
-            delta = CGVector(dx: loc.x - pre.x, dy: loc.y - pre.y)
-            preParkPointer = loc
-        } else {
-            delta = CGVector(dx: loc.x - lastPointer.x, dy: loc.y - lastPointer.y)
-            lastPointer = loc
-            preParkPointer = nil
-            if hypot(loc.x - pointerAnchor.x, loc.y - pointerAnchor.y) > parkRadius {
-                preParkPointer = loc
-                CGWarpMouseCursorPosition(pointerAnchor)
-                lastPointer = pointerAnchor
-            }
-        }
-        // If the pointer didn't move at all (macOS kept it still for us), use the raw delta.
-        if delta.dx == 0 && delta.dy == 0 {
-            delta = CGVector(dx: event.deltaX, dy: event.deltaY)
-        }
-        return delta
     }
 
     private func reattachCursor() {
         guard cursorDetached else { return }
         cursorDetached = false
-        CGAssociateMouseAndMouseCursorPosition(1)
-        // Put the real pointer where the crosshair ended up (but never exactly in a corner).
-        let p = awayFromCorners(cursor)
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-        CGWarpMouseCursorPosition(CGPoint(x: p.x, y: primaryHeight - p.y))
-        CGAssociateMouseAndMouseCursorPosition(1)
         BackgroundCursor.show()
-    }
-
-    private func awayFromCorners(_ p: NSPoint) -> NSPoint {
-        guard !displays.isEmpty else { return p }
-        let f = displays[currentIndex(for: p)].frame
-        let margin: CGFloat = 4
-        var q = p
-        let nearX = p.x < f.minX + margin || p.x > f.maxX - margin
-        let nearY = p.y < f.minY + margin || p.y > f.maxY - margin
-        if nearX && nearY {
-            q.x = min(max(p.x, f.minX + margin), f.maxX - margin)
-            q.y = min(max(p.y, f.minY + margin), f.maxY - margin)
-        }
-        return q
     }
 
     private func index(containing p: NSPoint) -> Int? {
@@ -364,9 +301,8 @@ final class CaptureController {
     }
 
     private func move(by event: NSEvent) {
-        let delta = pointerDelta(for: event)
-        // Screen y grows downward; Cocoa's y axis points up.
-        var p = NSPoint(x: cursor.x + delta.dx, y: cursor.y - delta.dy)
+        // The crosshair sits exactly on the real (hidden) pointer.
+        var p = NSEvent.mouseLocation
 
         switch drag {
         case .creatingRect(let anchor):
@@ -696,7 +632,7 @@ final class OverlayView: NSView {
         sizeLabel = PillLayer(fontSize: 11, scale: scale)
         hintLabel = PillLayer(fontSize: 13, scale: scale)
 
-        // macOS's own crosshair pointer, drawn where the (detached) pointer is.
+        // macOS's own crosshair pointer, drawn where the hidden real pointer is.
         let crosshair = NSCursor.crosshair
         cursorHotSpot = crosshair.hotSpot
         cursorSize = crosshair.image.size
