@@ -2,7 +2,7 @@ name: Build macscr
 
 on:
   push:
-    branches: [main]
+    branches: [main, claude/recording-smoke-test]
   pull_request:
   workflow_dispatch:
 
@@ -44,6 +44,17 @@ jobs:
 
       - name: Build
         run: ./build.sh
+
+      - name: Smoke test
+        run: |
+          mkdir -p smoke-out
+          swiftc -swift-version 5 -target arm64-apple-macos14.0 $(ls Sources/*.swift | grep -v /main.swift) smoke/main.swift -o smoke-bin
+          ./smoke-bin "$PWD/smoke-out" || true
+          ls -la smoke-out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smoke
+          path: smoke-out/
 
       - name: Collect zip and dmg
         run: |
