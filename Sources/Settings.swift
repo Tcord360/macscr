@@ -47,6 +47,19 @@ struct Shortcut: Codable, Equatable {
     }
 }
 
+/// A single key you hold down: ⇧, ⌥, ⌃ or any ordinary key. (⌘ is taken by search.)
+struct HoldKey: Codable, Equatable {
+    var keyCode: UInt32?          // nil for a modifier
+    var modifierFlags: UInt       // 0 for an ordinary key
+    var label: String
+
+    static let shift = HoldKey(keyCode: nil, modifierFlags: NSEvent.ModifierFlags.shift.rawValue, label: "⇧")
+    static let option = HoldKey(keyCode: nil, modifierFlags: NSEvent.ModifierFlags.option.rawValue, label: "⌥")
+    static let control = HoldKey(keyCode: nil, modifierFlags: NSEvent.ModifierFlags.control.rawValue, label: "⌃")
+
+    var flags: NSEvent.ModifierFlags { NSEvent.ModifierFlags(rawValue: modifierFlags) }
+}
+
 enum KeyNames {
     static let special: [UInt16: String] = [
         36: "↩", 76: "⌤", 48: "⇥", 49: "Space", 51: "⌫", 53: "⎋", 117: "⌦",
@@ -125,6 +138,19 @@ enum Settings {
     static var confirmKey: Shortcut {
         get { shortcut(forKey: "confirmKey", fallback: .defaultConfirm) }
         set { setShortcut(newValue, forKey: "confirmKey") }
+    }
+
+    /// Held while letting go of the selection (or double-clicking) to record video.
+    static var recordKey: HoldKey {
+        get {
+            if let data = defaults.data(forKey: "recordKey"),
+               let k = try? JSONDecoder().decode(HoldKey.self, from: data) { return k }
+            return .shift
+        }
+        set {
+            defaults.set(try? JSONEncoder().encode(newValue), forKey: "recordKey")
+            notify()
+        }
     }
 
     /// Whether the capture shortcut is active.

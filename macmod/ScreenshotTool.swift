@@ -67,6 +67,7 @@ final class ScreenshotTool: NSObject, MacModPlugin {
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         observers.removeAll()
         capture?.cancel()
+        ScreenRecorder.shared.stop()
         updateHotKey()
     }
 
@@ -131,6 +132,11 @@ final class ScreenshotTool: NSObject, MacModPlugin {
 
     private func startCapture() {
         guard running else { return }
+        // While recording, the shortcut stops the recording.
+        if ScreenRecorder.shared.isBusy {
+            ScreenRecorder.shared.stop()
+            return
+        }
         // Pressing the shortcut again while capturing closes the capture (like Esc).
         if let current = capture {
             current.cancel()

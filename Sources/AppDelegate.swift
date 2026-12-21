@@ -59,6 +59,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// Quitting (or updating) while recording saves the video first.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard ScreenRecorder.shared.isBusy else { return .terminateNow }
+        Task {
+            await ScreenRecorder.shared.stopAndWait()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     /// Opening the app again (Finder, Spotlight, Dock) shows Settings — this is how
     /// you get back in when the menu bar icon is hidden.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -184,6 +194,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: Capture
 
     private func startCapture() {
+        // While recording, the shortcut stops the recording.
+        if ScreenRecorder.shared.isBusy {
+            ScreenRecorder.shared.stop()
+            return
+        }
         // Pressing the shortcut again while capturing closes the capture (like Esc).
         if let running = capture {
             running.cancel()

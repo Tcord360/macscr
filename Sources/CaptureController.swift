@@ -107,11 +107,15 @@ final class CaptureController {
     private var pendingExit: DispatchWorkItem?
     private var commandHeld = false
     private var searchArmed = false                              // ⌘ was held during this selection
+    private var recordArmed = false                              // the record key was held (and not ⌘)
+    private var recordKeyDown = false                            // record key is down (if it isn't a modifier)
+    private var currentFlags: NSEvent.ModifierFlags = []
 
     private var instaSnap = true
     private var freeform = false
     private var searchProvider = SearchProvider.googleLens
     private var confirmKey = Shortcut.defaultConfirm
+    private var recordKey = HoldKey.shift
     private var captureShortcut = Shortcut.defaultCapture
 
     private var monitor: Any?
@@ -164,9 +168,11 @@ final class CaptureController {
         freeform = Settings.selectionMode == .freeform
         searchProvider = Settings.searchProvider
         confirmKey = Settings.confirmKey
+        recordKey = Settings.recordKey
         captureShortcut = Settings.shortcut
         cursor = NSEvent.mouseLocation
-        commandHeld = NSEvent.modifierFlags.contains(.command)
+        currentFlags = NSEvent.modifierFlags
+        commandHeld = currentFlags.contains(.command)
 
         // Activate macscr so it can hide and hold the pointer (blocks hot corners). Its other
         // windows are tucked away first so Settings doesn't jump to the front.
@@ -201,7 +207,7 @@ final class CaptureController {
 
         monitor = NSEvent.addLocalMonitorForEvents(matching: [
             .mouseMoved, .leftMouseDragged, .rightMouseDragged,
-            .leftMouseDown, .leftMouseUp, .rightMouseDown, .keyDown, .flagsChanged,
+            .leftMouseDown, .leftMouseUp, .rightMouseDown, .keyDown, .keyUp, .flagsChanged,
         ]) { [weak self] event in
             MainActor.assumeIsolated { self?.handle(event) }
             return nil
@@ -212,7 +218,8 @@ final class CaptureController {
         displays.forEach { $0.view.playIntro() }
     }
 
-    private func finish(with image: CGImage?, scale: CGFloat, search: Bool) {
+    private func finish(with image: CGImage?, scale: CGFloat, search: Bool,
+                        record: (screen: NSScreen, rect: NSRect)? = nil) {
         guard !finished else { return }
         finished = true
         pendingExit?.cancel()
@@ -236,6 +243,7 @@ final class CaptureController {
                 Output.deliver(image, scale: scale)
             }
         }
+        if let record { ScreenRecorder.shared.start(screen: record.screen, rect: record.rect) }
         onFinish?()
     }
 
@@ -380,12 +388,24 @@ final class CaptureController {
             finish(with: nil, scale: 1, search: false)       // right-click cancels
         case .keyDown:
             keyDown(event)
+        case .keyUp:
+            if let code = recordKey.keyCode, UInt32(event.keyCode) == code {
+                recordKeyDown = false
+                render()
+            }
         case .flagsChanged:
-            commandHeld = event.modifierFlags.contains(.command)
+            currentFlags = event.modifierFlags
+            commandHeld = currentFlags.contains(.command)
             render()
         default:
             break
         }
+    }
+
+    /// Whether the record key is held. ⌘ (search) wins if both are.
+    private func isRecordHeld(_ flags: NSEvent.ModifierFlags) -> Bool {
+        guard !flags.contains(.command) else { return false }
+        return recordKey.keyCode == nil ? flags.contains(recordKey.flags) : recordKeyDown
     }
 
     private func move(by event: NSEvent) {
@@ -437,6 +457,7 @@ final class CaptureController {
             drag = .none
             selection = (idx, .rect(displays[idx].frame))
             searchArmed = withCommand
+            recordArmed = isRecordHeld(event.modifierFlags)
             if instaSnap {
                 commit()
             } else {
@@ -446,6 +467,7 @@ final class CaptureController {
         }
 
         searchArmed = false
+        recordArmed = false
         if !instaSnap, let sel = selection, sel.index == idx, sel.shape.contains(cursor) {
             drag = .moving(original: sel.shape, mouseStart: cursor)
         } else {
@@ -465,6 +487,8 @@ final class CaptureController {
         drag = .none
         // Search only if ⌘ is held at the moment you let go.
         searchArmed = event.modifierFlags.contains(.command)
+        // Same for the record key: video instead of a screenshot.
+        recordArmed = isRecordHeld(event.modifierFlags)
 
         if wasCreating {
             if let sel = selection, sel.shape.isUsable {
@@ -477,6 +501,7 @@ final class CaptureController {
                 // window first, since a second click means "whole screen".
                 selection = nil
                 searchArmed = false
+                recordArmed = false
                 let work = DispatchWorkItem { [weak self] in
                     MainActor.assumeIsolated { self?.finish(with: nil, scale: 1, search: false) }
                 }
@@ -491,12 +516,24 @@ final class CaptureController {
         let mods = event.modifierFlags.intersection(Shortcut.relevantModifiers)
         if (event.keyCode == 53 && mods.isEmpty) || captureShortcut.matches(event) {   // Esc or the capture shortcut
             finish(with: nil, scale: 1, search: false)
+        } else if let code = recordKey.keyCode, UInt32(event.keyCode) == code, instaSnap || code != confirmKey.keyCode {
+            if !recordKeyDown {
+                recordKeyDown = true
+                render()
+            }
         } else if !instaSnap, selection != nil {
-            if confirmKey.matches(event) {
+            if isRecordHeld(event.modifierFlags), confirmKey.flags.isDisjoint(with: recordKey.flags),
+               confirmKey.matches(event, ignoring: recordKey.flags) {
                 searchArmed = false
+                recordArmed = true          // record key + confirm key records
+                commit()
+            } else if confirmKey.matches(event) {
+                searchArmed = false
+                recordArmed = false
                 commit()
             } else if mods.contains(.command), confirmKey.matches(event, ignoring: .command) {
                 searchArmed = true          // ⌘ + confirm key searches
+                recordArmed = false
                 commit()
             }
         }
@@ -506,6 +543,12 @@ final class CaptureController {
         guard let sel = selection, sel.shape.isUsable else { return }
         let d = displays[sel.index]
         let local = sel.shape.offsetBy(dx: -d.frame.minX, dy: -d.frame.minY)
+        if recordArmed {
+            // Video is always a rectangle; a freeform selection records the box around it.
+            guard let screen = NSScreen.screens.first(where: { $0.frame == d.frame }) else { return }
+            finish(with: nil, scale: 1, search: false, record: (screen, local.bounds))
+            return
+        }
         let search = searchArmed
         finish(with: Self.crop(d.image, frameSize: d.frame.size, shape: local), scale: d.scale, search: search)
     }
@@ -556,6 +599,7 @@ final class CaptureController {
         let dragging = drag.isActive
         let cursorIndex = (dragging ? selection?.index : nil) ?? currentIndex(for: cursor)
         let searching = selection != nil && commandHeld      // preview: ⌘ is down right now
+        let recording = isRecordHeld(currentFlags)           // same for the record key
         let name = searchProvider.displayName
 
         var hint: String? = nil
@@ -568,9 +612,19 @@ final class CaptureController {
                     ? "Press ⌘\(confirmKey.displayString) to search with \(name)"
                     : "Select an area, then press ⌘\(confirmKey.displayString) to search with \(name)"
             }
+        } else if recording {
+            let key = recordKey.label
+            if instaSnap {
+                hint = dragging ? "Let go while holding \(key) to record this area"
+                                : "Holding \(key): drag to record an area  ·  double-click to record the whole screen"
+            } else {
+                hint = selection != nil && !dragging
+                    ? "Press \(key)\(confirmKey.displayString) to record this area"
+                    : "Select an area, then press \(key)\(confirmKey.displayString) to record it"
+            }
         } else if !instaSnap {
             hint = (selection != nil && !dragging)
-                ? "Press \(confirmKey.displayString) to capture  ·  ⌘\(confirmKey.displayString) to search  ·  drag inside to move  ·  Esc to cancel"
+                ? "Press \(confirmKey.displayString) to capture  ·  ⌘\(confirmKey.displayString) to search  ·  \(recordKey.label)\(confirmKey.displayString) to record  ·  drag inside to move  ·  Esc to cancel"
                 : "Drag to select  ·  double-click for full screen  ·  Esc to cancel"
         }
 
@@ -585,7 +639,7 @@ final class CaptureController {
                 local = sel.shape.offsetBy(dx: -origin.x, dy: -origin.y)
             }
             d.view.update(cursor: localCursor, selection: local, drawing: drawingLasso,
-                          searching: searching, hint: i == cursorIndex ? hint : nil)
+                          searching: searching, recording: recording, hint: i == cursorIndex ? hint : nil)
         }
     }
 
@@ -790,7 +844,8 @@ final class OverlayView: NSView {
         }
     }
 
-    func update(cursor: NSPoint?, selection: SelectionShape?, drawing: Bool, searching: Bool, hint: String?) {
+    func update(cursor: NSPoint?, selection: SelectionShape?, drawing: Bool, searching: Bool,
+                recording: Bool, hint: String?) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
@@ -800,8 +855,9 @@ final class OverlayView: NSView {
             dim.addPath(outline(for: shape, closed: true))
             borderLayer.path = outline(for: shape, closed: !drawing)
             borderLayer.strokeColor = searching ? NSColor.systemBlue.cgColor
+                                                : recording ? NSColor.systemRed.cgColor
                                                 : NSColor.white.withAlphaComponent(0.9).cgColor
-            borderLayer.lineWidth = searching ? 2 : 1
+            borderLayer.lineWidth = searching || recording ? 2 : 1
             borderLayer.isHidden = false
 
             let b = shape.bounds

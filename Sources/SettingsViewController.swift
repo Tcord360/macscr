@@ -68,6 +68,71 @@ final class ShortcutRecorderButton: NSButton {
     }
 }
 
+/// Button that records a single key to hold: ⇧, ⌥, ⌃ or an ordinary key.
+final class HoldKeyRecorderButton: NSButton {
+    var onChange: ((HoldKey) -> Void)?
+    var key: HoldKey { didSet { updateTitle() } }
+    private var monitor: Any?
+
+    init(key: HoldKey) {
+        self.key = key
+        super.init(frame: .zero)
+        bezelStyle = .rounded
+        target = self
+        action = #selector(toggleRecording)
+        widthAnchor.constraint(greaterThanOrEqualToConstant: 130).isActive = true
+        updateTitle()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    private func updateTitle() {
+        title = monitor != nil ? "Press a key…" : key == .shift ? "⇧ Shift" : key.label
+    }
+
+    @objc private func toggleRecording() {
+        guard monitor == nil else { return stopRecording() }
+        NotificationCenter.default.post(name: Settings.recordingStateChanged, object: true)
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
+            guard let self else { return event }
+            self.handle(event)
+            return nil
+        }
+        updateTitle()
+    }
+
+    func stopRecording() {
+        guard let m = monitor else { return }
+        NSEvent.removeMonitor(m)
+        monitor = nil
+        updateTitle()
+        NotificationCenter.default.post(name: Settings.recordingStateChanged, object: false)
+    }
+
+    private func handle(_ event: NSEvent) {
+        let new: HoldKey
+        if event.type == .flagsChanged {
+            let mods = event.modifierFlags.intersection(Shortcut.relevantModifiers)
+            if mods.isEmpty { return }                      // a key was let go
+            guard let match = [HoldKey.shift, .option, .control].first(where: { $0.flags == mods }) else {
+                NSSound.beep()                              // ⌘ searches, so it can't record too
+                return
+            }
+            new = match
+        } else if event.keyCode == 53 {                     // Esc cancels
+            return stopRecording()
+        } else if UInt32(event.keyCode) == Settings.confirmKey.keyCode {
+            NSSound.beep()                                  // that key already confirms
+            return
+        } else {
+            new = HoldKey(keyCode: UInt32(event.keyCode), modifierFlags: 0, label: KeyNames.label(for: event))
+        }
+        key = new
+        stopRecording()
+        onChange?(new)
+    }
+}
+
 /// The settings controls. Shown in macscr's Settings window, and as the Screenshots page of
 /// MacMod's Settings (`embedded`: no Launch at Login / menu bar icon rows, MacMod's has its own).
 final class SettingsViewController: NSViewController {
@@ -90,6 +155,9 @@ final class SettingsViewController: NSViewController {
     private let searchControl = NSSegmentedControl(labels: ["Google Lens", "Siri (Visual Look Up)"],
                                                    trackingMode: .selectOne, target: nil, action: nil)
     private let searchHelp = NSTextField(wrappingLabelWithString: "")
+
+    private let recordKeyRecorder = HoldKeyRecorderButton(key: Settings.recordKey)
+    private let recordHelp = NSTextField(wrappingLabelWithString: "")
 
     private let copyBox = NSButton(checkboxWithTitle: "Copy to clipboard", target: nil, action: nil)
     private let saveBox = NSButton(checkboxWithTitle: "Save to folder", target: nil, action: nil)
@@ -164,11 +232,14 @@ final class SettingsViewController: NSViewController {
         modeControl.action = #selector(modeChanged)
         searchControl.target = self
         searchControl.action = #selector(searchChanged)
-        for help in [modeHelp, searchHelp] {
+        recordKeyRecorder.onChange = { Settings.recordKey = $0 }
+        let recordReset = NSButton(title: "Reset to ⇧", target: self, action: #selector(resetRecordKey))
+        for help in [modeHelp, searchHelp, recordHelp] {
             help.textColor = .secondaryLabelColor
             help.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         }
         searchHelp.preferredMaxLayoutWidth = 360
+        recordHelp.preferredMaxLayoutWidth = 360
 
         note.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         note.preferredMaxLayoutWidth = 360
@@ -186,17 +257,19 @@ final class SettingsViewController: NSViewController {
             [empty, confirmHelp],                                             // 9
             [label("⌘ Search"), searchControl],                               // 10
             [empty, searchHelp],                                              // 11
-            [label("Output"), copyBox],                                       // 12
-            [empty, saveBox],                                                 // 13
-            [empty, row([folderLabel, chooseButton])],                        // 14
-            [empty, note],                                                    // 15
+            [label("Record video"), row([recordKeyRecorder, recordReset])],   // 12
+            [empty, recordHelp],                                              // 13
+            [label("Output"), copyBox],                                       // 14
+            [empty, saveBox],                                                 // 15
+            [empty, row([folderLabel, chooseButton])],                        // 16
+            [empty, note],                                                    // 17
         ])
         grid.column(at: 0).xPlacement = .trailing
         grid.yPlacement = .center
         grid.rowSpacing = 8
         grid.columnSpacing = 12
         let shift = generalRows.count - 3
-        for i in [3, 4, 6, 9, 11, 14] { grid.row(at: i + shift).topPadding = 14 }
+        for i in [3, 4, 6, 9, 11, 13, 16] { grid.row(at: i + shift).topPadding = 14 }
         grid.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(grid)
 
@@ -237,12 +310,13 @@ final class SettingsViewController: NSViewController {
             ? "Hold ⌘ when you let go of the selection to search it with Google Lens. Results open in a chat window where you can ask follow-up questions."
             : "Hold ⌘ when you let go of the selection to open it in Visual Look Up (Siri knowledge, Live Text, translate)."
 
+        recordKeyRecorder.key = Settings.recordKey
+        recordHelp.stringValue = "Hold \(Settings.recordKey.label) when you let go of the selection to record that area, or while double-clicking to record the whole screen. Stop with \(Settings.shortcut.displayString) or the timer at the top of the screen. Recordings have no sound and are always saved in the folder below."
+
         copyBox.state = Settings.copyToClipboard ? .on : .off
         let save = Settings.saveToFolder
         saveBox.state = save ? .on : .off
         folderLabel.stringValue = (Settings.saveFolder.path as NSString).abbreviatingWithTildeInPath
-        folderLabel.textColor = save ? .labelColor : .disabledControlTextColor
-        chooseButton.isEnabled = save
 
         if !Settings.copyToClipboard && !save {
             note.stringValue = "Copy and Save are both off, so screenshots won't be kept anywhere."
@@ -262,6 +336,7 @@ final class SettingsViewController: NSViewController {
     func stopRecording() {
         shortcutRecorder.stopRecording()
         confirmRecorder.stopRecording()
+        recordKeyRecorder.stopRecording()
     }
 
     // MARK: Actions
@@ -289,6 +364,11 @@ final class SettingsViewController: NSViewController {
     @objc private func resetConfirm() {
         confirmRecorder.stopRecording()
         Settings.confirmKey = .defaultConfirm
+    }
+
+    @objc private func resetRecordKey() {
+        recordKeyRecorder.stopRecording()
+        Settings.recordKey = .shift
     }
 
     @objc private func chooseFolder() {

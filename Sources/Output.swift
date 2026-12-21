@@ -22,21 +22,39 @@ enum Output {
         }
     }
 
-    private static func save(_ data: Data) {
+    /// Moves a finished recording to the save folder (always: a video has to live somewhere)
+    /// and copies the file to the clipboard if copying is on.
+    static func deliverRecording(_ temp: URL) throws -> URL {
+        let url = try newFileURL(prefix: "Recording", ext: "mp4")
+        try FileManager.default.moveItem(at: temp, to: url)
+        if Settings.copyToClipboard {
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.writeObjects([url as NSURL])
+        }
+        return url
+    }
+
+    /// An unused, dated file name in the save folder (created if needed).
+    private static func newFileURL(prefix: String, ext: String) throws -> URL {
         let folder = Settings.saveFolder
         let fm = FileManager.default
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
+        let base = "\(prefix) \(formatter.string(from: Date()))"
+        var url = folder.appendingPathComponent("\(base).\(ext)")
+        var n = 2
+        while fm.fileExists(atPath: url.path) {
+            url = folder.appendingPathComponent("\(base) (\(n)).\(ext)")
+            n += 1
+        }
+        return url
+    }
+
+    private static func save(_ data: Data) {
         do {
-            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
-            let formatter = DateFormatter()
-            formatter.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
-            let base = "Screenshot \(formatter.string(from: Date()))"
-            var url = folder.appendingPathComponent("\(base).png")
-            var n = 2
-            while fm.fileExists(atPath: url.path) {
-                url = folder.appendingPathComponent("\(base) (\(n)).png")
-                n += 1
-            }
-            try data.write(to: url)
+            try data.write(to: newFileURL(prefix: "Screenshot", ext: "png"))
         } catch {
             let alert = NSAlert()
             alert.messageText = "Couldn't save the screenshot"
