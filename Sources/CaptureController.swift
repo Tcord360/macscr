@@ -67,8 +67,8 @@ enum SelectionShape {
 /// Freezes every screen (by grabbing a still of each one), dims it, and lets
 /// the user drag out a selection.
 ///
-/// While capturing, the real pointer is hidden and macscr draws the crosshair
-/// exactly where it is.
+/// While capturing, macscr is active, the real pointer is hidden and held still
+/// (so hot corners can't fire), and macscr draws its own crosshair.
 @MainActor
 final class CaptureController {
     var onFinish: (() -> Void)?
@@ -168,9 +168,9 @@ final class CaptureController {
         cursor = NSEvent.mouseLocation
         commandHeld = NSEvent.modifierFlags.contains(.command)
 
-        // Don't activate macscr: that would bring its other windows (like Settings) to the
-        // front and make macOS leave Mission Control. The overlay is a non-activating panel
-        // that still gets the keyboard and mouse.
+        // Activate macscr so it can hide and hold the pointer (blocks hot corners). Its other
+        // windows are tucked away first so Settings doesn't jump to the front.
+        activateForCapture()
         for (screen, image) in shots {
             let window = OverlayWindow(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
                                        backing: .buffered, defer: false)
@@ -224,6 +224,7 @@ final class CaptureController {
         reattachCursor()
         displays.forEach { $0.window.orderOut(nil) }
         displays.removeAll()
+        returnFocus(openingResults: image != nil && search)
         // Free whatever was warmed up but won't be used.
         let searching = image != nil && search
         if !(searching && searchProvider == .googleLens) { LensBrowser.discardPrewarmed() }
@@ -240,17 +241,70 @@ final class CaptureController {
 
     // MARK: Pointer handling
 
-    /// While capturing, the real pointer itself is shown as the system crosshair.
-    /// Hot corners are not blocked: the pointer moves freely.
+    /// While capturing, the real pointer is hidden and detached from the mouse, so it stays
+    /// where it was (no hot corners); macscr draws the crosshair and moves it from the
+    /// mouse/trackpad deltas. macOS only honours this for the active app, so the overlay
+    /// activates macscr while it's open.
     private func detachCursor() {
-        BackgroundCursor.showCrosshair()
+        NSCursor.hide()
+        CGAssociateMouseAndMouseCursorPosition(0)
         cursorDetached = true
     }
 
     private func reattachCursor() {
         guard cursorDetached else { return }
         cursorDetached = false
-        BackgroundCursor.restore()
+        // Put the real pointer where the crosshair ended up (but never exactly in a corner).
+        let p = awayFromCorners(cursor)
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+        CGWarpMouseCursorPosition(CGPoint(x: p.x, y: primaryHeight - p.y))
+        CGAssociateMouseAndMouseCursorPosition(1)
+        NSCursor.unhide()
+    }
+
+    private func awayFromCorners(_ p: NSPoint) -> NSPoint {
+        guard !displays.isEmpty else { return p }
+        let f = displays[currentIndex(for: p)].frame
+        let margin: CGFloat = 4
+        var q = p
+        let nearX = p.x < f.minX + margin || p.x > f.maxX - margin
+        let nearY = p.y < f.minY + margin || p.y > f.maxY - margin
+        if nearX && nearY {
+            q.x = min(max(p.x, f.minX + margin), f.maxX - margin)
+            q.y = min(max(p.y, f.minY + margin), f.maxY - margin)
+        }
+        return q
+    }
+
+    // MARK: Activation
+
+    /// The app you were in, given focus back when the overlay closes.
+    private var previousApp: NSRunningApplication?
+    /// macscr's own windows (like Settings), tucked away so activating doesn't raise them.
+    private var tuckedWindows: [NSWindow] = []
+
+    private func activateForCapture() {
+        let front = NSWorkspace.shared.frontmostApplication
+        if let front, front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            previousApp = front
+        }
+        tuckedWindows = NSApp.windows.filter { $0.isVisible && !($0 is OverlayWindow) && $0.level == .normal }
+        tuckedWindows.forEach { $0.orderOut(nil) }
+        NSApp.activate()
+    }
+
+    private func returnFocus(openingResults: Bool) {
+        // Put Settings etc. back where they were, behind the app you were using.
+        tuckedWindows.forEach { $0.orderBack(nil) }
+        tuckedWindows = []
+        if openingResults {
+            // The results window keeps macscr active; focus goes back when it closes.
+            if let app = previousApp { FocusReturn.remember(app) }
+        } else if let app = previousApp, !app.isTerminated {
+            NSApp.yieldActivation(to: app)
+            app.activate(options: [])
+        }
+        previousApp = nil
     }
 
     private func index(containing p: NSPoint) -> Int? {
@@ -301,9 +355,8 @@ final class CaptureController {
     }
 
     private func move(by event: NSEvent) {
-        if cursorDetached { NSCursor.crosshair.set() }   // keep it a crosshair if anything reset it
-        // The crosshair sits exactly on the real (hidden) pointer.
-        var p = NSEvent.mouseLocation
+        // Screen y grows downward; Cocoa's y axis points up.
+        var p = NSPoint(x: cursor.x + event.deltaX, y: cursor.y - event.deltaY)
 
         switch drag {
         case .creatingRect(let anchor):
@@ -627,16 +680,13 @@ final class OverlayView: NSView {
     private let cursorSize: NSSize
     private let sizeLabel: PillLayer
     private let hintLabel: PillLayer
-    /// The real pointer is shown as the system crosshair, so the drawn copy stays off
-    /// (two pointers on screen otherwise).
-    var drawsCursor = false
 
     init(frame: NSRect, image: CGImage, scale: CGFloat) {
         self.scale = scale
         sizeLabel = PillLayer(fontSize: 11, scale: scale)
         hintLabel = PillLayer(fontSize: 13, scale: scale)
 
-        // macOS's own crosshair image (only drawn if drawsCursor is on).
+        // macOS's own crosshair image, drawn where the (detached, hidden) pointer would be.
         let crosshair = NSCursor.crosshair
         cursorHotSpot = crosshair.hotSpot
         cursorSize = crosshair.image.size
@@ -684,16 +734,6 @@ final class OverlayView: NSView {
 
     override var acceptsFirstResponder: Bool { true }
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        trackingAreas.forEach(removeTrackingArea)
-        addTrackingArea(NSTrackingArea(rect: .zero,
-                                       options: [.cursorUpdate, .activeAlways, .inVisibleRect],
-                                       owner: self, userInfo: nil))
-    }
-
-    override func cursorUpdate(with event: NSEvent) { NSCursor.crosshair.set() }
-    override func resetCursorRects() { addCursorRect(bounds, cursor: .crosshair) }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     /// The screen fades to dark instead of switching at once.
@@ -750,7 +790,7 @@ final class OverlayView: NSView {
             // hotSpot is measured from the image's top-left; layers measure from the bottom-left.
             cursorLayer.position = CGPoint(x: (c.x - cursorHotSpot.x).rounded(),
                                            y: (c.y - (cursorSize.height - cursorHotSpot.y)).rounded())
-            cursorLayer.isHidden = !drawsCursor
+            cursorLayer.isHidden = false
         } else {
             cursorLayer.isHidden = true
         }
@@ -765,42 +805,5 @@ final class OverlayView: NSView {
         }
 
         CATransaction.commit()
-    }
-}
-
-/// Lets macscr change the pointer even though it isn't the active app (the overlay
-/// doesn't activate it). Uses the window server setting that lets a background app set
-/// the cursor; without it macOS only honours cursor changes from the frontmost app.
-@MainActor
-enum BackgroundCursor {
-    private typealias ConnectionID = UInt32
-    private typealias DefaultConnection = @convention(c) () -> ConnectionID
-    private typealias SetProperty = @convention(c) (ConnectionID, ConnectionID, CFString, CFTypeRef) -> Int32
-
-    private static var prepared = false
-    private static var active = false
-
-    private static func prepare() {
-        guard !prepared else { return }
-        prepared = true
-        guard let handle = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY),
-              let connSym = dlsym(handle, "_CGSDefaultConnection"),
-              let setSym = dlsym(handle, "CGSSetConnectionProperty") else { return }
-        let connection = unsafeBitCast(connSym, to: DefaultConnection.self)()
-        _ = unsafeBitCast(setSym, to: SetProperty.self)(connection, connection,
-                                                        "SetsCursorInBackground" as CFString, kCFBooleanTrue)
-    }
-
-    static func showCrosshair() {
-        guard !active else { return }
-        prepare()
-        NSCursor.crosshair.set()
-        active = true
-    }
-
-    static func restore() {
-        guard active else { return }
-        NSCursor.arrow.set()
-        active = false
     }
 }

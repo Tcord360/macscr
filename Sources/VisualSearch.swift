@@ -15,6 +15,11 @@ enum FocusReturn {
         }
     }
 
+    /// The app to go back to, when it's already known (macscr may be frontmost by now).
+    static func remember(_ app: NSRunningApplication) {
+        previous = app
+    }
+
     /// Call when a results window closes; `othersOpen` = other results windows still open.
     static func restore(othersOpen: Bool) {
         guard !othersOpen, let app = previous, !app.isTerminated else { return }
