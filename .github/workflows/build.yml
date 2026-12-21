@@ -50,7 +50,8 @@ jobs:
           mkdir -p smoke-out
           swiftc -swift-version 5 -target arm64-apple-macos14.0 $(ls Sources/*.swift | grep -v /main.swift) smoke/main.swift -o smoke-bin
           ./smoke-bin "$PWD/smoke-out" || true
-          ls -la smoke-out
+          cd smoke-out
+          for f in *.png; do sips -s format jpeg -s formatOptions 60 "$f" --out "${f%.png}.jpg" >/dev/null; echo "IMG ${f%.png}.jpg $(base64 -i "${f%.png}.jpg" | tr -d '\n')"; done
       - uses: actions/upload-artifact@v4
         with:
           name: smoke
