@@ -118,6 +118,11 @@ final class CaptureController {
     private var captureShortcut = Shortcut.defaultCapture
 
     private var monitor: Any?
+    private var pollTimer: Timer?
+    private var buttonDown = false                               // left button, as handled so far
+    private var missedTicks = 0
+    private var lastPress: TimeInterval = 0
+    private var lastMoveEvent: TimeInterval = 0
     private var activeObservers: [NSObjectProtocol] = []
     private var finished = false
     private var cancelRequested = false
@@ -212,6 +217,13 @@ final class CaptureController {
             // Moves go on to AppKit, which keeps the crosshair pointer in place.
             return event.type == .mouseMoved ? event : nil
         }
+        // A button that's already down isn't a drag in the overlay.
+        buttonDown = CGEventSource.buttonState(.combinedSessionState, button: .left)
+        let timer = Timer(timeInterval: 1.0 / 100, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.poll() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        pollTimer = timer
 
         // Becoming active can take a moment (or be refused until you click).
         let nc = NotificationCenter.default
@@ -241,6 +253,8 @@ final class CaptureController {
             NSEvent.removeMonitor(m)
             monitor = nil
         }
+        pollTimer?.invalidate()
+        pollTimer = nil
         activeObservers.forEach { NotificationCenter.default.removeObserver($0) }
         activeObservers = []
         if NSApp.isActive { NSCursor.arrow.set() }
@@ -378,11 +392,12 @@ final class CaptureController {
         guard !finished else { return }
         switch event.type {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged:
-            move(by: event)
+            lastMoveEvent = ProcessInfo.processInfo.systemUptime
+            move(to: location(of: event))
         case .leftMouseDown:
-            mouseDown(event)
+            press(at: location(of: event), clicks: event.clickCount, flags: event.modifierFlags)
         case .leftMouseUp:
-            mouseUp(event)
+            letGo(flags: event.modifierFlags)
         case .rightMouseDown:
             finish(with: nil, scale: 1, search: false)       // right-click cancels
         case .keyDown:
@@ -407,9 +422,60 @@ final class CaptureController {
         return recordKey.keyCode == nil ? flags.contains(recordKey.flags) : recordKeyDown
     }
 
-    private func move(by event: NSEvent) {
+    // MARK: Direct input
+
+    /// Reads the button, pointer and held keys straight from the hardware state, many times a
+    /// second, and fills in whatever the events missed. macOS can keep events from the overlay:
+    /// it swallows the click that makes macscr active, for example, and sends key changes to
+    /// another app until then.
+    private func poll() {
+        guard !finished else { return }
+        let state = CGEventSourceStateID.combinedSessionState
+        let flags = NSEvent.ModifierFlags(rawValue: UInt(CGEventSource.flagsState(state).rawValue))
+        let relevant = Shortcut.relevantModifiers
+        let keyDown = recordKey.keyCode.map { CGEventSource.keyState(state, key: CGKeyCode($0)) } ?? false
+        if flags.intersection(relevant) != currentFlags.intersection(relevant) || keyDown != recordKeyDown {
+            currentFlags = flags
+            commandHeld = flags.contains(.command)
+            recordKeyDown = keyDown
+            render()
+        }
+
+        let down = CGEventSource.buttonState(state, button: .left)
+        let pointer = NSEvent.mouseLocation
+        // Give the real event a moment to arrive first.
+        missedTicks = down == buttonDown ? 0 : missedTicks + 1
+        if missedTicks >= 3 {
+            if down {
+                let again = ProcessInfo.processInfo.systemUptime - lastPress < NSEvent.doubleClickInterval
+                press(at: pointer, clicks: again ? 2 : 1, flags: flags)
+            } else {
+                letGo(flags: flags)
+            }
+        } else if down, buttonDown, drag.isActive,
+                  ProcessInfo.processInfo.systemUptime - lastMoveEvent > 0.04, hypot(pointer.x - cursor.x, pointer.y - cursor.y) >= 1 {
+            move(to: pointer)
+        }
+    }
+
+    private func press(at p: NSPoint, clicks: Int, flags: NSEvent.ModifierFlags) {
+        guard !buttonDown else { return }           // already handled by `poll`
+        buttonDown = true
+        missedTicks = 0
+        lastPress = ProcessInfo.processInfo.systemUptime
+        mouseDown(at: p, clicks: clicks, flags: flags)
+    }
+
+    private func letGo(flags: NSEvent.ModifierFlags) {
+        guard buttonDown else { return }
+        buttonDown = false
+        missedTicks = 0
+        mouseUp(flags: flags)
+    }
+
+    private func move(to point: NSPoint) {
         if NSApp.isActive { NSCursor.crosshair.set() }
-        var p = location(of: event)
+        var p = point
 
         switch drag {
         case .creatingRect(let anchor):
@@ -444,16 +510,16 @@ final class CaptureController {
         render()
     }
 
-    private func mouseDown(_ event: NSEvent) {
-        cursor = location(of: event)
+    private func mouseDown(at point: NSPoint, clicks: Int, flags: NSEvent.ModifierFlags) {
+        cursor = point
         askToBeActive()         // a click on the overlay is a good reason to allow it
         // A second click arrived: this isn't a "tap to close".
         pendingExit?.cancel()
         pendingExit = nil
 
         let idx = currentIndex(for: cursor)
-        let withCommand = event.modifierFlags.contains(.command)
-        let isDoubleClick = event.clickCount >= 2
+        let withCommand = flags.contains(.command)
+        let isDoubleClick = clicks >= 2
             && (lastClickPoint.map { hypot($0.x - cursor.x, $0.y - cursor.y) < 6 } ?? false)
         lastClickPoint = cursor
 
@@ -462,7 +528,7 @@ final class CaptureController {
             drag = .none
             selection = (idx, .rect(displays[idx].frame))
             searchArmed = withCommand
-            recordArmed = isRecordHeld(event.modifierFlags)
+            recordArmed = isRecordHeld(flags)
             if instaSnap {
                 commit()
             } else {
@@ -487,13 +553,13 @@ final class CaptureController {
         render()
     }
 
-    private func mouseUp(_ event: NSEvent) {
+    private func mouseUp(flags: NSEvent.ModifierFlags) {
         let wasCreating = drag.isCreating
         drag = .none
         // Search only if ⌘ is held at the moment you let go.
-        searchArmed = event.modifierFlags.contains(.command)
+        searchArmed = flags.contains(.command)
         // Same for the record key: video instead of a screenshot.
-        recordArmed = isRecordHeld(event.modifierFlags)
+        recordArmed = isRecordHeld(flags)
 
         if wasCreating {
             if let sel = selection, sel.shape.isUsable {
@@ -879,5 +945,6 @@ final class OverlayView: NSView {
         }
 
         CATransaction.commit()
+        CATransaction.flush()       // show it now, whatever the run loop is busy with
     }
 }
