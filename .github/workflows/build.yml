@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-15-intel   # much shorter queue than the Apple silicon Macs; builds for both
     env:
       BUILD_NUMBER: ${{ github.run_number }}
     steps:
