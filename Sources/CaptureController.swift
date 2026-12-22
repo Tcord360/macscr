@@ -67,8 +67,7 @@ enum SelectionShape {
 /// Freezes every screen (by grabbing a still of each one), dims it, and lets
 /// the user drag out a selection.
 ///
-/// While capturing, macscr is active, the real pointer is hidden and held still
-/// (so hot corners can't fire), and macscr draws its own crosshair.
+/// While capturing, macscr is active and the pointer is macOS's own crosshair.
 @MainActor
 final class CaptureController {
     var onFinish: (() -> Void)?
@@ -100,7 +99,7 @@ final class CaptureController {
     }
 
     private var displays: [Display] = []
-    private var cursor: NSPoint = .zero                          // virtual pointer, global coords
+    private var cursor: NSPoint = .zero                          // where the pointer is, global coords
     private var selection: (index: Int, shape: SelectionShape)?  // global coords
     private var drag: Drag = .none
     private var lastClickPoint: NSPoint?
@@ -119,7 +118,6 @@ final class CaptureController {
     private var captureShortcut = Shortcut.defaultCapture
 
     private var monitor: Any?
-    private var cursorDetached = false
     private var activeObservers: [NSObjectProtocol] = []
     private var finished = false
     private var cancelRequested = false
@@ -178,7 +176,7 @@ final class CaptureController {
         currentFlags = NSEvent.modifierFlags
         commandHeld = currentFlags.contains(.command)
 
-        // Activate macscr so it can hide and hold the pointer (blocks hot corners). Its other
+        // Activate macscr so it can turn the pointer into a crosshair. Its other
         // windows are tucked away first so Settings doesn't jump to the front.
         activateForCapture()
         for (screen, image) in shots {
@@ -211,7 +209,8 @@ final class CaptureController {
             .leftMouseDown, .leftMouseUp, .rightMouseDown, .keyDown, .keyUp, .flagsChanged,
         ]) { [weak self] event in
             MainActor.assumeIsolated { self?.handle(event) }
-            return nil
+            // Moves go on to AppKit, which keeps the crosshair pointer in place.
+            return event.type == .mouseMoved ? event : nil
         }
 
         // Becoming active can take a moment (or be refused until you click).
@@ -244,7 +243,7 @@ final class CaptureController {
         }
         activeObservers.forEach { NotificationCenter.default.removeObserver($0) }
         activeObservers = []
-        reattachCursor()
+        if NSApp.isActive { NSCursor.arrow.set() }
         displays.forEach { $0.window.orderOut(nil) }
         displays.removeAll()
         returnFocus(openingResults: image != nil && search)
@@ -265,52 +264,18 @@ final class CaptureController {
 
     // MARK: Pointer handling
 
-    /// There is only ever one pointer. While macscr is active, the real one is hidden and
-    /// held where it was (so no hot corners), and macscr draws the crosshair from the
-    /// mouse/trackpad deltas. macOS only honours that for the active app, so while macscr
-    /// isn't active the real pointer is used and no crosshair is drawn.
+    /// The pointer you see is always the real one, shown as macOS's crosshair; macscr never
+    /// draws a second one. macOS lets only the active app change the pointer's shape, so
+    /// until macscr is active it stays the normal arrow.
     private func activeChanged() {
         guard !finished else { return }
-        if NSApp.isActive {
-            if !cursorDetached {
-                cursor = NSEvent.mouseLocation
-                detachCursor()
-            }
-        } else {
-            reattachCursor()
-        }
+        if NSApp.isActive { NSCursor.crosshair.set() }
         render()
     }
 
-    private func detachCursor() {
-        NSCursor.hide()
-        CGAssociateMouseAndMouseCursorPosition(0)
-        cursorDetached = true
-    }
-
-    private func reattachCursor() {
-        guard cursorDetached else { return }
-        cursorDetached = false
-        // Put the real pointer where the crosshair ended up (but never exactly in a corner).
-        let p = awayFromCorners(cursor)
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-        CGWarpMouseCursorPosition(CGPoint(x: p.x, y: primaryHeight - p.y))
-        CGAssociateMouseAndMouseCursorPosition(1)
-        NSCursor.unhide()
-    }
-
-    private func awayFromCorners(_ p: NSPoint) -> NSPoint {
-        guard !displays.isEmpty else { return p }
-        let f = displays[currentIndex(for: p)].frame
-        let margin: CGFloat = 4
-        var q = p
-        let nearX = p.x < f.minX + margin || p.x > f.maxX - margin
-        let nearY = p.y < f.minY + margin || p.y > f.maxY - margin
-        if nearX && nearY {
-            q.x = min(max(p.x, f.minX + margin), f.maxX - margin)
-            q.y = min(max(p.y, f.minY + margin), f.maxY - margin)
-        }
-        return q
+    /// Where the pointer was for this event, in global coordinates.
+    private func location(of event: NSEvent) -> NSPoint {
+        event.window?.convertPoint(toScreen: event.locationInWindow) ?? NSEvent.mouseLocation
     }
 
     // MARK: Activation
@@ -443,14 +408,17 @@ final class CaptureController {
     }
 
     private func move(by event: NSEvent) {
-        // Screen y grows downward; Cocoa's y axis points up.
-        var p = cursorDetached ? NSPoint(x: cursor.x + event.deltaX, y: cursor.y - event.deltaY)
-                               : NSEvent.mouseLocation
+        if NSApp.isActive { NSCursor.crosshair.set() }
+        var p = location(of: event)
 
         switch drag {
         case .creatingRect(let anchor):
             guard let sel = selection else { break }
-            p = clamp(p, to: displays[sel.index].frame)
+            let f = displays[sel.index].frame
+            p = clamp(p, to: f)
+            // The pointer stops just short of the right and bottom edges: include them.
+            if p.x > f.maxX - 1.5 { p.x = f.maxX }
+            if p.y < f.minY + 1.5 { p.y = f.minY }
             selection = (sel.index, .rect(Self.rect(anchor, p)))
         case .creatingLasso:
             guard let sel = selection, case .lasso(var pts) = sel.shape else { break }
@@ -477,6 +445,7 @@ final class CaptureController {
     }
 
     private func mouseDown(_ event: NSEvent) {
+        cursor = location(of: event)
         askToBeActive()         // a click on the overlay is a good reason to allow it
         // A second click arrived: this isn't a "tap to close".
         pendingExit?.cancel()
@@ -669,12 +638,11 @@ final class CaptureController {
 
         for (i, d) in displays.enumerated() {
             let origin = d.frame.origin
-            let localCursor = cursorDetached && i == cursorIndex ? NSPoint(x: cursor.x - origin.x, y: cursor.y - origin.y) : nil
             var local: SelectionShape? = nil
             if let sel = selection, sel.index == i {
                 local = sel.shape.offsetBy(dx: -origin.x, dy: -origin.y)
             }
-            d.view.update(cursor: localCursor, selection: local, drawing: drawingLasso,
+            d.view.update(selection: local, drawing: drawingLasso,
                           searching: searching, recording: recording, hint: i == cursorIndex ? hint : nil)
         }
     }
@@ -748,7 +716,7 @@ final class CaptureController {
 }
 
 /// An ordinary window, not a non-activating panel: clicking it must make macscr active,
-/// or macOS won't let macscr hide the pointer.
+/// or macOS won't let macscr change the pointer.
 final class OverlayWindow: NSWindow {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
@@ -801,9 +769,6 @@ final class OverlayView: NSView {
     private let scale: CGFloat
     private let dimLayer = CAShapeLayer()
     private let borderLayer = CAShapeLayer()
-    private let cursorLayer = CALayer()
-    private let cursorHotSpot: NSPoint
-    private let cursorSize: NSSize
     private let sizeLabel: PillLayer
     private let hintLabel: PillLayer
 
@@ -812,10 +777,6 @@ final class OverlayView: NSView {
         sizeLabel = PillLayer(fontSize: 11, scale: scale)
         hintLabel = PillLayer(fontSize: 13, scale: scale)
 
-        // macOS's own crosshair image, drawn where the (detached, hidden) pointer would be.
-        let crosshair = NSCursor.crosshair
-        cursorHotSpot = crosshair.hotSpot
-        cursorSize = crosshair.image.size
         super.init(frame: frame)
 
         let root = CALayer()
@@ -846,19 +807,13 @@ final class OverlayView: NSView {
         root.addSublayer(sizeLabel)
         root.addSublayer(hintLabel)
 
-        let contentsScale = crosshair.image.recommendedLayerContentsScale(scale)
-        cursorLayer.contents = crosshair.image.layerContents(forContentsScale: contentsScale)
-        cursorLayer.contentsScale = contentsScale
-        cursorLayer.bounds = CGRect(origin: .zero, size: cursorSize)
-        cursorLayer.anchorPoint = .zero
-        cursorLayer.isHidden = true
-        root.addSublayer(cursorLayer)
-        for l in [dimLayer, borderLayer, cursorLayer] as [CALayer] { l.actions = still }
+        for l in [dimLayer, borderLayer] as [CALayer] { l.actions = still }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     override var acceptsFirstResponder: Bool { true }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .crosshair) }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -882,7 +837,7 @@ final class OverlayView: NSView {
         }
     }
 
-    func update(cursor: NSPoint?, selection: SelectionShape?, drawing: Bool, searching: Bool,
+    func update(selection: SelectionShape?, drawing: Bool, searching: Bool,
                 recording: Bool, hint: String?) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -913,15 +868,6 @@ final class OverlayView: NSView {
             sizeLabel.isHidden = true
         }
         dimLayer.path = dim
-
-        if let c = cursor {
-            // hotSpot is measured from the image's top-left; layers measure from the bottom-left.
-            cursorLayer.position = CGPoint(x: (c.x - cursorHotSpot.x).rounded(),
-                                           y: (c.y - (cursorSize.height - cursorHotSpot.y)).rounded())
-            cursorLayer.isHidden = false
-        } else {
-            cursorLayer.isHidden = true
-        }
 
         if let hint {
             let size = hintLabel.setText(hint)
