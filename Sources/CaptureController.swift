@@ -120,6 +120,7 @@ final class CaptureController {
 
     private var monitor: Any?
     private var cursorDetached = false
+    private var activeObservers: [NSObjectProtocol] = []
     private var finished = false
     private var cancelRequested = false
 
@@ -178,11 +179,8 @@ final class CaptureController {
         // windows are tucked away first so Settings doesn't jump to the front.
         activateForCapture()
         for (screen, image) in shots {
-            let window = OverlayWindow(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
+            let window = OverlayWindow(contentRect: screen.frame, styleMask: .borderless,
                                        backing: .buffered, defer: false)
-            window.hidesOnDeactivate = false
-            window.becomesKeyOnlyIfNeeded = false
-            window.isFloatingPanel = true
             window.setFrame(screen.frame, display: false)
             window.isReleasedWhenClosed = false
             window.animationBehavior = .none      // no macOS "window opening" zoom: appear instantly, full size
@@ -213,8 +211,17 @@ final class CaptureController {
             return nil
         }
 
-        detachCursor()
-        render()
+        // Becoming active can take a moment (or be refused until you click).
+        let nc = NotificationCenter.default
+        activeObservers = [
+            nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.activeChanged() }
+            },
+            nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.activeChanged() }
+            },
+        ]
+        activeChanged()
         displays.forEach { $0.view.playIntro() }
     }
 
@@ -228,6 +235,8 @@ final class CaptureController {
             NSEvent.removeMonitor(m)
             monitor = nil
         }
+        activeObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        activeObservers = []
         reattachCursor()
         displays.forEach { $0.window.orderOut(nil) }
         displays.removeAll()
@@ -249,10 +258,23 @@ final class CaptureController {
 
     // MARK: Pointer handling
 
-    /// While capturing, the real pointer is hidden and detached from the mouse, so it stays
-    /// where it was (no hot corners); macscr draws the crosshair and moves it from the
-    /// mouse/trackpad deltas. macOS only honours this for the active app, so the overlay
-    /// activates macscr while it's open.
+    /// There is only ever one pointer. While macscr is active, the real one is hidden and
+    /// held where it was (so no hot corners), and macscr draws the crosshair from the
+    /// mouse/trackpad deltas. macOS only honours that for the active app, so while macscr
+    /// isn't active the real pointer is used and no crosshair is drawn.
+    private func activeChanged() {
+        guard !finished else { return }
+        if NSApp.isActive {
+            if !cursorDetached {
+                cursor = NSEvent.mouseLocation
+                detachCursor()
+            }
+        } else {
+            reattachCursor()
+        }
+        render()
+    }
+
     private func detachCursor() {
         NSCursor.hide()
         CGAssociateMouseAndMouseCursorPosition(0)
@@ -410,7 +432,8 @@ final class CaptureController {
 
     private func move(by event: NSEvent) {
         // Screen y grows downward; Cocoa's y axis points up.
-        var p = NSPoint(x: cursor.x + event.deltaX, y: cursor.y - event.deltaY)
+        var p = cursorDetached ? NSPoint(x: cursor.x + event.deltaX, y: cursor.y - event.deltaY)
+                               : NSEvent.mouseLocation
 
         switch drag {
         case .creatingRect(let anchor):
@@ -633,7 +656,7 @@ final class CaptureController {
 
         for (i, d) in displays.enumerated() {
             let origin = d.frame.origin
-            let localCursor = i == cursorIndex ? NSPoint(x: cursor.x - origin.x, y: cursor.y - origin.y) : nil
+            let localCursor = cursorDetached && i == cursorIndex ? NSPoint(x: cursor.x - origin.x, y: cursor.y - origin.y) : nil
             var local: SelectionShape? = nil
             if let sel = selection, sel.index == i {
                 local = sel.shape.offsetBy(dx: -origin.x, dy: -origin.y)
@@ -711,7 +734,9 @@ final class CaptureController {
     }
 }
 
-final class OverlayWindow: NSPanel {
+/// An ordinary window, not a non-activating panel: clicking it must make macscr active,
+/// or macOS won't let macscr hide the pointer.
+final class OverlayWindow: NSWindow {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 }
