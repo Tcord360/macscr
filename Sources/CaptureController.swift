@@ -165,6 +165,9 @@ final class CaptureController {
             return
         }
 
+        // An open menu is in the frozen picture now, so it can close.
+        MenuWatcher.closeOwnMenus()
+
         instaSnap = Settings.instaSnap
         freeform = Settings.selectionMode == .freeform
         searchProvider = Settings.searchProvider

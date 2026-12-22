@@ -16,24 +16,26 @@ final class HotKeyManager {
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
                                  eventKind: UInt32(kEventHotKeyPressed))
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        InstallEventHandler(GetApplicationEventTarget(), { _, _, userData in
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, userData in
             guard let userData else { return noErr }
             let manager = Unmanaged<HotKeyManager>.fromOpaque(userData).takeUnretainedValue()
-            // Already on the main thread: run now, so it also works while a menu is open.
-            manager.fire()
+            manager.hotKeyPressed(at: event.map { GetEventTime($0) } ?? ProcessInfo.processInfo.systemUptime)
             return noErr
         }, 1, &spec, selfPtr, &handlerRef)
     }
 
     private var lastFired: TimeInterval = 0
 
-    /// Runs the shortcut's action once, even if both the system-wide hotkey and the
-    /// menu key monitor see the same key press.
+    /// While a menu is open macOS holds the hotkey back until it closes. `MenuWatcher` has
+    /// already handled that key press by then, so the late event is dropped.
+    private func hotKeyPressed(at time: TimeInterval) {
+        guard time > lastFired + 0.15 else { return }
+        fire()
+    }
+
+    /// Runs the shortcut's action.
     func fire() {
-        let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastFired > 0.3 else { return }
-        lastFired = now
-        MainActor.assumeIsolated { MenuWatcher.closeOpenMenus() }
+        lastFired = ProcessInfo.processInfo.systemUptime
         onTrigger?()
     }
 
@@ -56,13 +58,22 @@ final class HotKeyManager {
     }
 }
 
-/// Keeps track of this app's open menus (like a dropdown in Settings), so the capture
-/// shortcut can close them and open the overlay straight away instead of waiting.
+/// Makes the capture shortcut work while a menu or dropdown is open, in any app.
+///
+/// macOS doesn't deliver system-wide hotkeys until the menu closes. So after a click, this
+/// looks whether a menu is on screen, and only while one is, checks the shortcut's keys
+/// itself. (Needs no extra permission, and does nothing the rest of the time.)
 @MainActor
 enum MenuWatcher {
+    /// The manager that owns the capture shortcut.
+    static weak var manager: HotKeyManager?
+
     private static var installed = false
-    private static var open: [NSMenu] = []
-    private static var keyMonitor: Any?
+    private static var monitors: [Any] = []
+    private static var ownMenus: [NSMenu] = []
+    private static var timer: Timer?
+    private static var ticks = 0
+    private static var wasDown = false
 
     static func install() {
         guard !installed else { return }
@@ -71,31 +82,72 @@ enum MenuWatcher {
         nc.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil) { note in
             guard let menu = note.object as? NSMenu else { return }
             MainActor.assumeIsolated {
-                if !open.contains(where: { $0 === menu }) { open.append(menu) }
+                if !ownMenus.contains(where: { $0 === menu }) { ownMenus.append(menu) }
+                watch()
             }
         }
         nc.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: nil) { note in
             guard let menu = note.object as? NSMenu else { return }
-            MainActor.assumeIsolated { open.removeAll { $0 === menu } }
+            MainActor.assumeIsolated { ownMenus.removeAll { $0 === menu } }
         }
-        // While one of our menus is open it takes the keyboard, and the system-wide
-        // shortcut may not come through: catch the shortcut here too.
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            MainActor.assumeIsolated {
-                guard !open.isEmpty, let manager, let shortcut = manager.registered,
-                      shortcut.matches(event) else { return event }
-                manager.fire()
-                return nil
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown]
+        if let m = NSEvent.addGlobalMonitorForEvents(matching: clicks, handler: { _ in
+            MainActor.assumeIsolated { lookForMenuSoon() }
+        }) { monitors.append(m) }
+    }
+
+    /// Closes this app's own open menus.
+    static func closeOwnMenus() {
+        let menus = ownMenus
+        ownMenus.removeAll()
+        menus.forEach { $0.cancelTrackingWithoutAnimation() }
+    }
+
+    private static func lookForMenuSoon() {
+        guard manager?.registered != nil else { return }
+        for delay in [0.15, 0.5] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                MainActor.assumeIsolated {
+                    if timer == nil, isMenuOnScreen { watch() }
+                }
             }
         }
     }
 
-    /// The manager that owns the capture shortcut.
-    static weak var manager: HotKeyManager?
+    private static var isMenuOnScreen: Bool {
+        if !ownMenus.isEmpty { return true }
+        let menuLayer = Int(CGWindowLevelForKey(.popUpMenuWindow))
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+        return windows.contains { $0[kCGWindowLayer as String] as? Int == menuLayer }
+    }
 
-    static func closeOpenMenus() {
-        let menus = open
-        open.removeAll()
-        menus.forEach { $0.cancelTrackingWithoutAnimation() }
+    private static func watch() {
+        guard timer == nil else { return }
+        ticks = 0
+        wasDown = shortcutIsDown
+        let t = Timer(timeInterval: 1.0 / 50, repeats: true) { _ in
+            MainActor.assumeIsolated { tick() }
+        }
+        RunLoop.main.add(t, forMode: .common)       // also runs while our own menu is open
+        timer = t
+    }
+
+    private static func tick() {
+        ticks += 1
+        let down = shortcutIsDown
+        let pressed = down && !wasDown
+        wasDown = down
+        if pressed { manager?.fire() }
+        if ticks % 25 == 0, !isMenuOnScreen {
+            timer?.invalidate()
+            timer = nil
+        }
+    }
+
+    private static var shortcutIsDown: Bool {
+        guard let shortcut = manager?.registered,
+              CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(shortcut.keyCode)) else { return false }
+        let mods = NSEvent.ModifierFlags(rawValue: UInt(CGEventSource.flagsState(.combinedSessionState).rawValue))
+        return mods.intersection(Shortcut.relevantModifiers) == shortcut.flags
     }
 }
