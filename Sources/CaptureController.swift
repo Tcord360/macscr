@@ -226,6 +226,10 @@ final class CaptureController {
         ]
         activeChanged()
         displays.forEach { $0.view.playIntro() }
+        // macOS can refuse the first request; ask again now that the overlay is showing.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            MainActor.assumeIsolated { self?.askToBeActive() }
+        }
     }
 
     private func finish(with image: CGImage?, scale: CGFloat, search: Bool,
@@ -322,6 +326,11 @@ final class CaptureController {
         let depth: Int           // position front-to-back
     }
     private var tucked: [Tucked] = []
+
+    private func askToBeActive() {
+        guard !finished, !NSApp.isActive else { return }
+        NSApp.activate(ignoringOtherApps: true)
+    }
 
     private func activateForCapture() {
         let front = NSWorkspace.shared.frontmostApplication
@@ -468,6 +477,7 @@ final class CaptureController {
     }
 
     private func mouseDown(_ event: NSEvent) {
+        askToBeActive()         // a click on the overlay is a good reason to allow it
         // A second click arrived: this isn't a "tap to close".
         pendingExit?.cancel()
         pendingExit = nil

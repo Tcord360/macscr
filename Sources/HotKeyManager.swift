@@ -26,15 +26,11 @@ final class HotKeyManager {
 
     private var lastFired: TimeInterval = 0
 
-    /// While a menu is open macOS holds the hotkey back until it closes. `MenuWatcher` has
-    /// already handled that key press by then, so the late event is dropped.
-    private func hotKeyPressed(at time: TimeInterval) {
-        guard time > lastFired + 0.15 else { return }
-        fire()
-    }
-
-    /// Runs the shortcut's action.
-    func fire() {
+    /// Runs the shortcut's action for a key press at `time` (seconds since startup).
+    /// In some menus macOS delivers the hotkey right away, in others only once the menu
+    /// closes, and `MenuWatcher` sees the same press too: whichever comes second is dropped.
+    func hotKeyPressed(at time: TimeInterval) {
+        guard time > lastFired + 0.25 else { return }
         lastFired = ProcessInfo.processInfo.systemUptime
         onTrigger?()
     }
@@ -137,7 +133,7 @@ enum MenuWatcher {
         let down = shortcutIsDown
         let pressed = down && !wasDown
         wasDown = down
-        if pressed { manager?.fire() }
+        if pressed { manager?.hotKeyPressed(at: ProcessInfo.processInfo.systemUptime) }
         if ticks % 25 == 0, !isMenuOnScreen {
             timer?.invalidate()
             timer = nil
