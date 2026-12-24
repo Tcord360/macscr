@@ -64,6 +64,11 @@ enum SelectionShape {
     }
 }
 
+/// What happens with the selection, depending on the key held when you let go.
+enum CaptureAction {
+    case screenshot, search, record, copyText
+}
+
 /// Freezes every screen (by grabbing a still of each one), dims it, and lets
 /// the user drag out a selection.
 ///
@@ -104,9 +109,7 @@ final class CaptureController {
     private var drag: Drag = .none
     private var lastClickPoint: NSPoint?
     private var pendingExit: DispatchWorkItem?
-    private var commandHeld = false
-    private var searchArmed = false                              // ⌘ was held during this selection
-    private var recordArmed = false                              // the record key was held (and not ⌘)
+    private var armed = CaptureAction.screenshot                 // what this selection is for
     private var recordKeyDown = false                            // record key is down (if it isn't a modifier)
     private var currentFlags: NSEvent.ModifierFlags = []
 
@@ -132,7 +135,7 @@ final class CaptureController {
         if displays.isEmpty {
             cancelRequested = true      // still grabbing the screens; stop when that's done
         } else {
-            finish(with: nil, scale: 1, search: false)
+            finish(with: nil, scale: 1, action: .screenshot)
         }
     }
 
@@ -179,7 +182,6 @@ final class CaptureController {
         captureShortcut = Settings.shortcut
         cursor = NSEvent.mouseLocation
         currentFlags = NSEvent.modifierFlags
-        commandHeld = currentFlags.contains(.command)
 
         // Activate macscr so it can turn the pointer into a crosshair. Its other
         // windows are tucked away first so Settings doesn't jump to the front.
@@ -243,8 +245,8 @@ final class CaptureController {
         }
     }
 
-    private func finish(with image: CGImage?, scale: CGFloat, search: Bool,
-                        record: (screen: NSScreen, rect: NSRect)? = nil) {
+    private func finish(with image: CGImage?, scale: CGFloat, action: CaptureAction,
+                        screen: NSScreen? = nil, area: NSRect = .zero) {
         guard !finished else { return }
         finished = true
         pendingExit?.cancel()
@@ -260,19 +262,18 @@ final class CaptureController {
         if NSApp.isActive { NSCursor.arrow.set() }
         displays.forEach { $0.window.orderOut(nil) }
         displays.removeAll()
-        returnFocus(openingResults: image != nil && search)
+        let searching = image != nil && action == .search
+        returnFocus(openingResults: searching)
         // Free whatever was warmed up but won't be used.
-        let searching = image != nil && search
         if !(searching && searchProvider == .googleLens) { LensBrowser.discardPrewarmed() }
         if !(searching && searchProvider == .siri) { LookUpPanel.discardPrewarmed() }
-        if let image {
-            if search {
-                VisualSearch.run(image, scale: scale)
-            } else {
-                Output.deliver(image, scale: scale)
-            }
+        switch action {
+        case .screenshot: if let image { Output.deliver(image, scale: scale) }
+        case .search: if let image { VisualSearch.run(image, scale: scale) }
+        case .copyText:
+            if let image, let screen = screen ?? NSScreen.main { TextGrabber.copyText(from: image, on: screen) }
+        case .record: if let screen { ScreenRecorder.shared.start(screen: screen, rect: area) }
         }
-        if let record { ScreenRecorder.shared.start(screen: record.screen, rect: record.rect) }
         onFinish?()
     }
 
@@ -399,7 +400,7 @@ final class CaptureController {
         case .leftMouseUp:
             letGo(flags: event.modifierFlags)
         case .rightMouseDown:
-            finish(with: nil, scale: 1, search: false)       // right-click cancels
+            finish(with: nil, scale: 1, action: .screenshot)       // right-click cancels
         case .keyDown:
             keyDown(event)
         case .keyUp:
@@ -409,17 +410,18 @@ final class CaptureController {
             }
         case .flagsChanged:
             currentFlags = event.modifierFlags
-            commandHeld = currentFlags.contains(.command)
             render()
         default:
             break
         }
     }
 
-    /// Whether the record key is held. ⌘ (search) wins if both are.
-    private func isRecordHeld(_ flags: NSEvent.ModifierFlags) -> Bool {
-        guard !flags.contains(.command) else { return false }
-        return recordKey.keyCode == nil ? flags.contains(recordKey.flags) : recordKeyDown
+    /// What letting go now would do: ⌘ searches, the record key records, ⌥ copies text.
+    private func action(for flags: NSEvent.ModifierFlags) -> CaptureAction {
+        if flags.contains(.command) { return .search }
+        if recordKey.keyCode == nil ? flags.contains(recordKey.flags) : recordKeyDown { return .record }
+        if flags.contains(.option) { return .copyText }
+        return .screenshot
     }
 
     // MARK: Direct input
@@ -436,7 +438,6 @@ final class CaptureController {
         let keyDown = recordKey.keyCode.map { CGEventSource.keyState(state, key: CGKeyCode($0)) } ?? false
         if flags.intersection(relevant) != currentFlags.intersection(relevant) || keyDown != recordKeyDown {
             currentFlags = flags
-            commandHeld = flags.contains(.command)
             recordKeyDown = keyDown
             render()
         }
@@ -518,7 +519,6 @@ final class CaptureController {
         pendingExit = nil
 
         let idx = currentIndex(for: cursor)
-        let withCommand = flags.contains(.command)
         let isDoubleClick = clicks >= 2
             && (lastClickPoint.map { hypot($0.x - cursor.x, $0.y - cursor.y) < 6 } ?? false)
         lastClickPoint = cursor
@@ -527,8 +527,7 @@ final class CaptureController {
             // Double-click: the whole display.
             drag = .none
             selection = (idx, .rect(displays[idx].frame))
-            searchArmed = withCommand
-            recordArmed = isRecordHeld(flags)
+            armed = action(for: flags)
             if instaSnap {
                 commit()
             } else {
@@ -537,8 +536,7 @@ final class CaptureController {
             return
         }
 
-        searchArmed = false
-        recordArmed = false
+        armed = .screenshot
         if !instaSnap, let sel = selection, sel.index == idx, sel.shape.contains(cursor) {
             drag = .moving(original: sel.shape, mouseStart: cursor)
         } else {
@@ -556,10 +554,8 @@ final class CaptureController {
     private func mouseUp(flags: NSEvent.ModifierFlags) {
         let wasCreating = drag.isCreating
         drag = .none
-        // Search only if ⌘ is held at the moment you let go.
-        searchArmed = flags.contains(.command)
-        // Same for the record key: video instead of a screenshot.
-        recordArmed = isRecordHeld(flags)
+        // Only what's held at the moment you let go counts.
+        armed = action(for: flags)
 
         if wasCreating {
             if let sel = selection, sel.shape.isUsable {
@@ -571,10 +567,9 @@ final class CaptureController {
                 // A tap on empty space closes the overlay. Wait for the double-click
                 // window first, since a second click means "whole screen".
                 selection = nil
-                searchArmed = false
-                recordArmed = false
+                armed = .screenshot
                 let work = DispatchWorkItem { [weak self] in
-                    MainActor.assumeIsolated { self?.finish(with: nil, scale: 1, search: false) }
+                    MainActor.assumeIsolated { self?.finish(with: nil, scale: 1, action: .screenshot) }
                 }
                 pendingExit = work
                 DispatchQueue.main.asyncAfter(deadline: .now() + NSEvent.doubleClickInterval, execute: work)
@@ -586,27 +581,33 @@ final class CaptureController {
     private func keyDown(_ event: NSEvent) {
         let mods = event.modifierFlags.intersection(Shortcut.relevantModifiers)
         if (event.keyCode == 53 && mods.isEmpty) || captureShortcut.matches(event) {   // Esc or the capture shortcut
-            finish(with: nil, scale: 1, search: false)
+            finish(with: nil, scale: 1, action: .screenshot)
         } else if let code = recordKey.keyCode, UInt32(event.keyCode) == code, instaSnap || code != confirmKey.keyCode {
             if !recordKeyDown {
                 recordKeyDown = true
                 render()
             }
         } else if !instaSnap, selection != nil {
-            if isRecordHeld(event.modifierFlags), confirmKey.flags.isDisjoint(with: recordKey.flags),
-               confirmKey.matches(event, ignoring: recordKey.flags) {
-                searchArmed = false
-                recordArmed = true          // record key + confirm key records
+            // The confirm key alone captures; together with a held key it does that key's action.
+            let held = action(for: event.modifierFlags)
+            let heldFlags = flags(for: held)
+            if held != .screenshot, confirmKey.flags.isDisjoint(with: heldFlags),
+               confirmKey.matches(event, ignoring: heldFlags) {
+                armed = held
                 commit()
             } else if confirmKey.matches(event) {
-                searchArmed = false
-                recordArmed = false
-                commit()
-            } else if mods.contains(.command), confirmKey.matches(event, ignoring: .command) {
-                searchArmed = true          // ⌘ + confirm key searches
-                recordArmed = false
+                armed = .screenshot
                 commit()
             }
+        }
+    }
+
+    private func flags(for action: CaptureAction) -> NSEvent.ModifierFlags {
+        switch action {
+        case .screenshot: return []
+        case .search: return .command
+        case .record: return recordKey.flags
+        case .copyText: return .option
         }
     }
 
@@ -614,14 +615,15 @@ final class CaptureController {
         guard let sel = selection, sel.shape.isUsable else { return }
         let d = displays[sel.index]
         let local = sel.shape.offsetBy(dx: -d.frame.minX, dy: -d.frame.minY)
-        if recordArmed {
+        let screen = NSScreen.screens.first(where: { $0.frame == d.frame })
+        if armed == .record {
             // Video is always a rectangle; a freeform selection records the box around it.
-            guard let screen = NSScreen.screens.first(where: { $0.frame == d.frame }) else { return }
-            finish(with: nil, scale: 1, search: false, record: (screen, local.bounds))
+            guard let screen else { return }
+            finish(with: nil, scale: 1, action: .record, screen: screen, area: local.bounds)
             return
         }
-        let search = searchArmed
-        finish(with: Self.crop(d.image, frameSize: d.frame.size, shape: local), scale: d.scale, search: search)
+        finish(with: Self.crop(d.image, frameSize: d.frame.size, shape: local), scale: d.scale,
+               action: armed, screen: screen)
     }
 
     /// Crops the frozen screen to the selection. Freeform selections become a PNG
@@ -669,33 +671,29 @@ final class CaptureController {
     private func render() {
         let dragging = drag.isActive
         let cursorIndex = (dragging ? selection?.index : nil) ?? currentIndex(for: cursor)
-        let searching = selection != nil && commandHeld      // preview: ⌘ is down right now
-        let recording = isRecordHeld(currentFlags)           // same for the record key
-        let name = searchProvider.displayName
+        let held = action(for: currentFlags)        // preview: what's held right now
+        let confirm = confirmKey.displayString
+        let hasSelection = selection != nil && !dragging
 
         var hint: String? = nil
-        if commandHeld {
-            if instaSnap {
-                hint = dragging ? "Let go while holding ⌘ to search with \(name)"
-                                : "Drag, then let go while holding ⌘ to search with \(name)"
-            } else {
-                hint = selection != nil && !dragging
-                    ? "Press ⌘\(confirmKey.displayString) to search with \(name)"
-                    : "Select an area, then press ⌘\(confirmKey.displayString) to search with \(name)"
+        if held != .screenshot {
+            let key: String, purpose: String
+            switch held {
+            case .record: (key, purpose) = (recordKey.label, "record this area")
+            case .copyText: (key, purpose) = ("⌥", "copy the text in it")
+            default: (key, purpose) = ("⌘", "search with \(searchProvider.displayName)")
             }
-        } else if recording {
-            let key = recordKey.label
             if instaSnap {
-                hint = dragging ? "Let go while holding \(key) to record this area"
-                                : "Holding \(key): drag to record an area  ·  double-click to record the whole screen"
+                hint = dragging ? "Let go while holding \(key) to \(purpose)"
+                                : "Drag, then let go while holding \(key) to \(purpose)  ·  double-click for the whole screen"
             } else {
-                hint = selection != nil && !dragging
-                    ? "Press \(key)\(confirmKey.displayString) to record this area"
-                    : "Select an area, then press \(key)\(confirmKey.displayString) to record it"
+                hint = hasSelection ? "Press \(key)\(confirm) to \(purpose)"
+                                    : "Select an area, then press \(key)\(confirm) to \(purpose)"
             }
         } else if !instaSnap {
-            hint = (selection != nil && !dragging)
-                ? "Press \(confirmKey.displayString) to capture  ·  ⌘\(confirmKey.displayString) to search  ·  \(recordKey.label)\(confirmKey.displayString) to record  ·  drag inside to move  ·  Esc to cancel"
+            let text = recordKey == .option ? "" : "⌥\(confirm) to copy text  ·  "
+            hint = hasSelection
+                ? "Press \(confirm) to capture  ·  ⌘\(confirm) to search  ·  \(recordKey.label)\(confirm) to record  ·  \(text)drag inside to move  ·  Esc to cancel"
                 : "Drag to select  ·  double-click for full screen  ·  Esc to cancel"
         }
 
@@ -709,7 +707,7 @@ final class CaptureController {
                 local = sel.shape.offsetBy(dx: -origin.x, dy: -origin.y)
             }
             d.view.update(selection: local, drawing: drawingLasso,
-                          searching: searching, recording: recording, hint: i == cursorIndex ? hint : nil)
+                          action: held, hint: i == cursorIndex ? hint : nil)
         }
     }
 
@@ -903,8 +901,7 @@ final class OverlayView: NSView {
         }
     }
 
-    func update(selection: SelectionShape?, drawing: Bool, searching: Bool,
-                recording: Bool, hint: String?) {
+    func update(selection: SelectionShape?, drawing: Bool, action: CaptureAction, hint: String?) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
@@ -913,10 +910,15 @@ final class OverlayView: NSView {
         if let shape = selection, shape.bounds.width > 0 || shape.bounds.height > 0 {
             dim.addPath(outline(for: shape, closed: true))
             borderLayer.path = outline(for: shape, closed: !drawing)
-            borderLayer.strokeColor = searching ? NSColor.systemBlue.cgColor
-                                                : recording ? NSColor.systemRed.cgColor
-                                                : NSColor.white.withAlphaComponent(0.9).cgColor
-            borderLayer.lineWidth = searching || recording ? 2 : 1
+            let color: NSColor
+            switch action {
+            case .screenshot: color = .white.withAlphaComponent(0.9)
+            case .search: color = .systemBlue
+            case .record: color = .systemRed
+            case .copyText: color = .systemGreen
+            }
+            borderLayer.strokeColor = color.cgColor
+            borderLayer.lineWidth = action == .screenshot ? 1 : 2
             borderLayer.isHidden = false
 
             let b = shape.bounds

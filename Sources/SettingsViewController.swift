@@ -68,7 +68,7 @@ final class ShortcutRecorderButton: NSButton {
     }
 }
 
-/// Button that records a single key to hold: ⇧, ⌥, ⌃ or an ordinary key.
+/// Button that records a single key to hold: ⇧, ⌃ or an ordinary key.
 final class HoldKeyRecorderButton: NSButton {
     var onChange: ((HoldKey) -> Void)?
     var key: HoldKey { didSet { updateTitle() } }
@@ -114,8 +114,8 @@ final class HoldKeyRecorderButton: NSButton {
         if event.type == .flagsChanged {
             let mods = event.modifierFlags.intersection(Shortcut.relevantModifiers)
             if mods.isEmpty { return }                      // a key was let go
-            guard let match = [HoldKey.shift, .option, .control].first(where: { $0.flags == mods }) else {
-                NSSound.beep()                              // ⌘ searches, so it can't record too
+            guard let match = [HoldKey.shift, .control].first(where: { $0.flags == mods }) else {
+                NSSound.beep()                              // ⌘ searches and ⌥ copies text
                 return
             }
             new = match
@@ -158,6 +158,8 @@ final class SettingsViewController: NSViewController {
 
     private let recordKeyRecorder = HoldKeyRecorderButton(key: Settings.recordKey)
     private let recordHelp = NSTextField(wrappingLabelWithString: "")
+
+    private let textHelp = NSTextField(wrappingLabelWithString: "")
 
     private let copyBox = NSButton(checkboxWithTitle: "Copy to clipboard", target: nil, action: nil)
     private let saveBox = NSButton(checkboxWithTitle: "Save to folder", target: nil, action: nil)
@@ -234,12 +236,13 @@ final class SettingsViewController: NSViewController {
         searchControl.action = #selector(searchChanged)
         recordKeyRecorder.onChange = { Settings.recordKey = $0 }
         let recordReset = NSButton(title: "Reset to ⇧", target: self, action: #selector(resetRecordKey))
-        for help in [modeHelp, searchHelp, recordHelp] {
+        for help in [modeHelp, searchHelp, recordHelp, textHelp] {
             help.textColor = .secondaryLabelColor
             help.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         }
         searchHelp.preferredMaxLayoutWidth = 360
         recordHelp.preferredMaxLayoutWidth = 360
+        textHelp.preferredMaxLayoutWidth = 360
 
         note.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         note.preferredMaxLayoutWidth = 360
@@ -259,6 +262,7 @@ final class SettingsViewController: NSViewController {
             [empty, searchHelp],                                              // 11
             [label("Record video"), row([recordKeyRecorder, recordReset])],   // 12
             [empty, recordHelp],                                              // 13
+            [label("⌥ Copy text"), textHelp],
             [label("Output"), copyBox],                                       // 14
             [empty, saveBox],                                                 // 15
             [empty, row([folderLabel, chooseButton])],                        // 16
@@ -269,7 +273,7 @@ final class SettingsViewController: NSViewController {
         grid.rowSpacing = 8
         grid.columnSpacing = 12
         let shift = generalRows.count - 3
-        for i in [3, 4, 6, 9, 11, 13, 16] { grid.row(at: i + shift).topPadding = 14 }
+        for i in [3, 4, 6, 9, 11, 13, 14, 17] { grid.row(at: i + shift).topPadding = 14 }
         grid.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(grid)
 
@@ -312,6 +316,9 @@ final class SettingsViewController: NSViewController {
 
         recordKeyRecorder.key = Settings.recordKey
         recordHelp.stringValue = "Hold \(Settings.recordKey.label) when you let go of the selection to record that area, or while double-clicking to record the whole screen. Stop with \(Settings.shortcut.displayString) or the timer at the top of the screen. Recordings have no sound and are always saved in the folder below."
+        textHelp.stringValue = Settings.recordKey == .option
+            ? "⌥ is your record key. Pick another one above to use ⌥ for copying text."
+            : "Hold ⌥ when you let go of the selection to copy the text in it instead of a picture."
 
         copyBox.state = Settings.copyToClipboard ? .on : .off
         let save = Settings.saveToFolder

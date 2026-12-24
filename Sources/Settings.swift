@@ -47,7 +47,8 @@ struct Shortcut: Codable, Equatable {
     }
 }
 
-/// A single key you hold down: ⇧, ⌥, ⌃ or any ordinary key. (⌘ is taken by search.)
+/// A single key you hold down: ⇧, ⌃ or any ordinary key. (⌘ searches, ⌥ copies text;
+/// ⌥ still works for people who picked it before.)
 struct HoldKey: Codable, Equatable {
     var keyCode: UInt32?          // nil for a modifier
     var modifierFlags: UInt       // 0 for an ordinary key
