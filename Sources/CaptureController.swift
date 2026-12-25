@@ -66,7 +66,7 @@ enum SelectionShape {
 
 /// What happens with the selection, depending on the key held when you let go.
 enum CaptureAction {
-    case screenshot, search, record, copyText
+    case screenshot, search, record
 }
 
 /// Freezes every screen (by grabbing a still of each one), dims it, and lets
@@ -110,6 +110,9 @@ final class CaptureController {
     private var lastClickPoint: NSPoint?
     private var pendingExit: DispatchWorkItem?
     private var armed = CaptureAction.screenshot                 // what this selection is for
+    private var selectingText = false                            // ⌥: Live Text instead of the box
+    private var textPicker: TextPicker?
+    private var lastTextSwitch: TimeInterval = 0
     private var recordKeyDown = false                            // record key is down (if it isn't a modifier)
     private var currentFlags: NSEvent.ModifierFlags = []
 
@@ -201,7 +204,10 @@ final class CaptureController {
 
             let view = OverlayView(frame: NSRect(origin: .zero, size: screen.frame.size),
                                    image: image, scale: screen.backingScaleFactor)
-            window.contentView = view
+            // The text selection view goes next to `view`, which hosts its own layers.
+            let container = NSView(frame: view.frame)
+            container.addSubview(view)
+            window.contentView = container
             window.orderFrontRegardless()
             displays.append(Display(frame: screen.frame, scale: screen.backingScaleFactor,
                                     image: image, window: window, view: view))
@@ -209,12 +215,14 @@ final class CaptureController {
 
         let keyWindow = displays[index(containing: cursor) ?? 0].window
         keyWindow.makeKeyAndOrderFront(nil)
-        keyWindow.makeFirstResponder(keyWindow.contentView)
+        keyWindow.makeFirstResponder(displays.first { $0.window === keyWindow }?.view)
 
         monitor = NSEvent.addLocalMonitorForEvents(matching: [
             .mouseMoved, .leftMouseDragged, .rightMouseDragged,
             .leftMouseDown, .leftMouseUp, .rightMouseDown, .keyDown, .keyUp, .flagsChanged,
         ]) { [weak self] event in
+            let selectingText = MainActor.assumeIsolated { self?.textEvent(event) }
+            if let selectingText { return selectingText ? event : nil }
             MainActor.assumeIsolated { self?.handle(event) }
             // Moves go on to AppKit, which keeps the crosshair pointer in place.
             return event.type == .mouseMoved ? event : nil
@@ -270,8 +278,6 @@ final class CaptureController {
         switch action {
         case .screenshot: if let image { Output.deliver(image, scale: scale) }
         case .search: if let image { VisualSearch.run(image, scale: scale) }
-        case .copyText:
-            if let image, let screen = screen ?? NSScreen.main { TextGrabber.copyText(from: image, on: screen) }
         case .record: if let screen { ScreenRecorder.shared.start(screen: screen, rect: area) }
         }
         onFinish?()
@@ -284,7 +290,7 @@ final class CaptureController {
     /// until macscr is active it stays the normal arrow.
     private func activeChanged() {
         guard !finished else { return }
-        if NSApp.isActive { NSCursor.crosshair.set() }
+        if NSApp.isActive, !selectingText { NSCursor.crosshair.set() }
         render()
     }
 
@@ -409,19 +415,103 @@ final class CaptureController {
                 render()
             }
         case .flagsChanged:
-            currentFlags = event.modifierFlags
-            render()
+            flagsChanged(to: event.modifierFlags)
         default:
             break
         }
     }
 
-    /// What letting go now would do: ⌘ searches, the record key records, ⌥ copies text.
+    /// What letting go now would do: ⌘ searches, the record key records.
     private func action(for flags: NSEvent.ModifierFlags) -> CaptureAction {
         if flags.contains(.command) { return .search }
         if recordKey.keyCode == nil ? flags.contains(recordKey.flags) : recordKeyDown { return .record }
-        if flags.contains(.option) { return .copyText }
         return .screenshot
+    }
+
+    // MARK: Selecting text
+
+    /// Pressing ⌥ by itself switches between the box and selecting text. (Not when it's
+    /// still down from the capture shortcut, or when it's the record key.)
+    private func flagsChanged(to flags: NSEvent.ModifierFlags) {
+        let before = currentFlags.intersection(Shortcut.relevantModifiers)
+        currentFlags = flags
+        if before.isEmpty, flags.intersection(Shortcut.relevantModifiers) == .option, recordKey != .option {
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastTextSwitch > 0.25 {
+                lastTextSwitch = now
+                setSelectingText(!selectingText)
+            }
+        }
+        render()
+    }
+
+    private func setSelectingText(_ on: Bool) {
+        guard !finished, on != selectingText else { return }
+        selectingText = on
+        pendingExit?.cancel()
+        pendingExit = nil
+        drag = .none
+        selection = nil
+        armed = .screenshot
+        buttonDown = CGEventSource.buttonState(.combinedSessionState, button: .left)
+        missedTicks = 0
+        if on {
+            if textPicker == nil {
+                textPicker = TextPicker(screens: displays.compactMap { d in d.window.contentView.map { (d.image, $0) } })
+                textPicker?.onStateChange = { [weak self] in self?.render() }
+            }
+            NSCursor.arrow.set()
+            textPicker?.show(in: displays[currentIndex(for: cursor)].window)
+        } else {
+            textPicker?.hide()
+            if NSApp.isActive { NSCursor.crosshair.set() }
+        }
+        for d in displays {
+            // Low enough for the right-click menu to open in front.
+            d.window.level = on ? NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue - 1) : .screenSaver
+            d.view.showsCrosshair = !on
+            if !on, d.window.isKeyWindow { d.window.makeFirstResponder(d.view) }
+        }
+    }
+
+    /// While selecting text: true lets the event through to the text selection view, false
+    /// means it's handled. Nil when not selecting text.
+    private func textEvent(_ event: NSEvent) -> Bool? {
+        guard selectingText, !finished else { return nil }
+        switch event.type {
+        case .flagsChanged:
+            flagsChanged(to: event.modifierFlags)
+            return true
+        case .keyDown:
+            let mods = event.modifierFlags.intersection(Shortcut.relevantModifiers)
+            if (event.keyCode == 53 && mods.isEmpty) || captureShortcut.matches(event) {
+                finish(with: nil, scale: 1, action: .screenshot)
+                return false
+            }
+            if mods == .command, let key = event.charactersIgnoringModifiers?.lowercased() {
+                if key == "c" {
+                    if textPicker?.copySelection() != true { NSSound.beep() }     // `poll` closes the overlay
+                    return false
+                }
+                if key == "a" {
+                    NSApp.sendAction(#selector(NSResponder.selectAll(_:)), to: nil, from: nil)
+                    return false
+                }
+            }
+            return true
+        case .leftMouseDown, .rightMouseDown:
+            cursor = location(of: event)
+            askToBeActive()
+            return true
+        default:
+            return true
+        }
+    }
+
+    private func finishCopying(_ text: String) {
+        let frame = displays[currentIndex(for: cursor)].frame
+        finish(with: nil, scale: 1, action: .screenshot)
+        if let screen = NSScreen.screens.first(where: { $0.frame == frame }) { TextPicker.confirm(text, on: screen) }
     }
 
     // MARK: Direct input
@@ -437,9 +527,13 @@ final class CaptureController {
         let relevant = Shortcut.relevantModifiers
         let keyDown = recordKey.keyCode.map { CGEventSource.keyState(state, key: CGKeyCode($0)) } ?? false
         if flags.intersection(relevant) != currentFlags.intersection(relevant) || keyDown != recordKeyDown {
-            currentFlags = flags
             recordKeyDown = keyDown
-            render()
+            flagsChanged(to: flags)
+        }
+        if selectingText {
+            // The button belongs to the text selection view now. Copied (also from its menu)? Done.
+            if let text = textPicker?.copiedText { finishCopying(text) }
+            return
         }
 
         let down = CGEventSource.buttonState(state, button: .left)
@@ -607,7 +701,6 @@ final class CaptureController {
         case .screenshot: return []
         case .search: return .command
         case .record: return recordKey.flags
-        case .copyText: return .option
         }
     }
 
@@ -671,16 +764,23 @@ final class CaptureController {
     private func render() {
         let dragging = drag.isActive
         let cursorIndex = (dragging ? selection?.index : nil) ?? currentIndex(for: cursor)
-        let held = action(for: currentFlags)        // preview: what's held right now
+        // Preview: what's held right now.
+        let held = selectingText ? .screenshot : action(for: currentFlags)
         let confirm = confirmKey.displayString
         let hasSelection = selection != nil && !dragging
 
         var hint: String? = nil
-        if held != .screenshot {
+        if selectingText {
+            switch textPicker?.state {
+            case .ready: hint = "Drag over text to select it  ·  ⌘C to copy  ·  ⌥ for screenshots  ·  Esc to close"
+            case .noText: hint = "No text found  ·  ⌥ for screenshots  ·  Esc to close"
+            case .unavailable: hint = "Text can't be read on this Mac  ·  ⌥ for screenshots  ·  Esc to close"
+            default: hint = "Reading text…"
+            }
+        } else if held != .screenshot {
             let key: String, purpose: String
             switch held {
             case .record: (key, purpose) = (recordKey.label, "record this area")
-            case .copyText: (key, purpose) = ("⌥", "copy the text in it")
             default: (key, purpose) = ("⌘", "search with \(searchProvider.displayName)")
             }
             if instaSnap {
@@ -691,7 +791,7 @@ final class CaptureController {
                                     : "Select an area, then press \(key)\(confirm) to \(purpose)"
             }
         } else if !instaSnap {
-            let text = recordKey == .option ? "" : "⌥\(confirm) to copy text  ·  "
+            let text = recordKey == .option ? "" : "⌥ to select text  ·  "
             hint = hasSelection
                 ? "Press \(confirm) to capture  ·  ⌘\(confirm) to search  ·  \(recordKey.label)\(confirm) to record  ·  \(text)drag inside to move  ·  Esc to cancel"
                 : "Drag to select  ·  double-click for full screen  ·  Esc to cancel"
@@ -707,7 +807,7 @@ final class CaptureController {
                 local = sel.shape.offsetBy(dx: -origin.x, dy: -origin.y)
             }
             d.view.update(selection: local, drawing: drawingLasso,
-                          action: held, hint: i == cursorIndex ? hint : nil)
+                          action: held, dimmed: !selectingText, hint: i == cursorIndex ? hint : nil)
         }
     }
 
@@ -877,7 +977,10 @@ final class OverlayView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     override var acceptsFirstResponder: Bool { true }
-    override func resetCursorRects() { addCursorRect(bounds, cursor: .crosshair) }
+    var showsCrosshair = true { didSet { window?.invalidateCursorRects(for: self) } }
+    override func resetCursorRects() {
+        if showsCrosshair { addCursorRect(bounds, cursor: .crosshair) }
+    }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -901,7 +1004,7 @@ final class OverlayView: NSView {
         }
     }
 
-    func update(selection: SelectionShape?, drawing: Bool, action: CaptureAction, hint: String?) {
+    func update(selection: SelectionShape?, drawing: Bool, action: CaptureAction, dimmed: Bool, hint: String?) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
@@ -915,7 +1018,6 @@ final class OverlayView: NSView {
             case .screenshot: color = .white.withAlphaComponent(0.9)
             case .search: color = .systemBlue
             case .record: color = .systemRed
-            case .copyText: color = .systemGreen
             }
             borderLayer.strokeColor = color.cgColor
             borderLayer.lineWidth = action == .screenshot ? 1 : 2
@@ -936,6 +1038,7 @@ final class OverlayView: NSView {
             sizeLabel.isHidden = true
         }
         dimLayer.path = dim
+        dimLayer.isHidden = !dimmed
 
         if let hint {
             let size = hintLabel.setText(hint)

@@ -115,7 +115,7 @@ final class HoldKeyRecorderButton: NSButton {
             let mods = event.modifierFlags.intersection(Shortcut.relevantModifiers)
             if mods.isEmpty { return }                      // a key was let go
             guard let match = [HoldKey.shift, .control].first(where: { $0.flags == mods }) else {
-                NSSound.beep()                              // ⌘ searches and ⌥ copies text
+                NSSound.beep()                              // ⌘ searches and ⌥ selects text
                 return
             }
             new = match
@@ -262,7 +262,7 @@ final class SettingsViewController: NSViewController {
             [empty, searchHelp],                                              // 11
             [label("Record video"), row([recordKeyRecorder, recordReset])],   // 12
             [empty, recordHelp],                                              // 13
-            [label("⌥ Copy text"), textHelp],
+            [label("⌥ Select text"), textHelp],
             [label("Output"), copyBox],                                       // 14
             [empty, saveBox],                                                 // 15
             [empty, row([folderLabel, chooseButton])],                        // 16
@@ -317,8 +317,8 @@ final class SettingsViewController: NSViewController {
         recordKeyRecorder.key = Settings.recordKey
         recordHelp.stringValue = "Hold \(Settings.recordKey.label) when you let go of the selection to record that area, or while double-clicking to record the whole screen. Stop with \(Settings.shortcut.displayString) or the timer at the top of the screen. Recordings have no sound and are always saved in the folder below."
         textHelp.stringValue = Settings.recordKey == .option
-            ? "⌥ is your record key. Pick another one above to use ⌥ for copying text."
-            : "Hold ⌥ when you let go of the selection to copy the text in it instead of a picture."
+            ? "⌥ is your record key. Pick another one above to use ⌥ for selecting text."
+            : "Press ⌥ while the screen is dimmed to highlight all text. Drag over the words you want and press ⌘C. Press ⌥ again to go back."
 
         copyBox.state = Settings.copyToClipboard ? .on : .off
         let save = Settings.saveToFolder
