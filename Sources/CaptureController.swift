@@ -108,7 +108,7 @@ final class CaptureController {
     private var selection: (index: Int, shape: SelectionShape)?  // global coords
     private var drag: Drag = .none
     private var lastClickPoint: NSPoint?
-    private var pendingExit: DispatchWorkItem?
+    private var pendingExit: MainLoop.Job?
     private var armed = CaptureAction.screenshot                 // what this selection is for
     private var selectingText = false                            // ⌥: Live Text instead of the box
     private var textPicker: TextPicker?
@@ -116,7 +116,9 @@ final class CaptureController {
     private var recordKeyDown = false                            // record key is down (if it isn't a modifier)
     private var currentFlags: NSEvent.ModifierFlags = []
 
-    private var suggestions: [Int: [NSRect]] = [:]               // per display, global coords
+    private var suggestions: [Int: [SnapSuggestions.Area]] = [:]             // per display, global coords
+    private var selectedWindow: CGWindowID?                      // the selection is this window in Mission Control
+    private var capturingWindow = false
 
     private var instaSnap = true
     private var freeform = false
@@ -130,6 +132,10 @@ final class CaptureController {
     private var buttonDown = false                               // left button, as handled so far
     private var missedTicks = 0
     private var lastPress: TimeInterval = 0
+    private var pressesSeen: UInt32 = 0                          // how many presses macOS counted and we handled
+    private var unseenTicks = 0
+    private var ignoreClicksBefore: TimeInterval = 0
+    private var escTicks = 0
     private var lastMoveEvent: TimeInterval = 0
     private var activeObservers: [NSObjectProtocol] = []
     private var finished = false
@@ -146,7 +152,7 @@ final class CaptureController {
 
     // MARK: Start / finish
 
-    func start() async {
+    func start() {
         guard ScreenPermission.isGranted else {
             ScreenPermission.showAlert()
             onFinish?()
@@ -159,16 +165,21 @@ final class CaptureController {
         case .siri: LookUpPanel.prewarm()
         }
 
-        let shots: [(NSScreen, CGImage)]
-        do {
-            shots = try await Self.captureAllScreens()
-        } catch {
-            LensBrowser.discardPrewarmed()
-            LookUpPanel.discardPrewarmed()
-            showPermissionAlert()
-            onFinish?()
-            return
+        Self.captureAllScreens { result in
+            switch result {
+            case .success(let shots):
+                self.show(shots)
+            case .failure:
+                LensBrowser.discardPrewarmed()
+                LookUpPanel.discardPrewarmed()
+                self.showPermissionAlert()
+                self.onFinish?()
+            }
         }
+    }
+
+    /// Opens the overlay with the frozen screens.
+    private func show(_ shots: [(NSScreen, CGImage)]) {
         guard !shots.isEmpty, !cancelRequested else {
             LensBrowser.discardPrewarmed()
             LookUpPanel.discardPrewarmed()
@@ -233,6 +244,8 @@ final class CaptureController {
         }
         // A button that's already down isn't a drag in the overlay.
         buttonDown = CGEventSource.buttonState(.combinedSessionState, button: .left)
+        pressesSeen = Self.pressCount
+        if CGEventSource.keyState(.combinedSessionState, key: 53) { escTicks = -1 }     // Esc already down
         let timer = Timer(timeInterval: 1.0 / 100, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
         }
@@ -242,34 +255,39 @@ final class CaptureController {
         // Becoming active can take a moment (or be refused until you click).
         let nc = NotificationCenter.default
         activeObservers = [
-            nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: nil) { [weak self] _ in
                 MainActor.assumeIsolated { self?.activeChanged() }
             },
-            nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: nil) { [weak self] _ in
                 MainActor.assumeIsolated { self?.activeChanged() }
             },
         ]
         activeChanged()
         displays.forEach { $0.view.playIntro() }
-        if let openWindows { findSuggestions(windows: openWindows) }
+        if let openWindows { findSuggestions(windows: openWindows.windows, missionControl: openWindows.missionControl) }
         // macOS can refuse the first request; ask again now that the overlay is showing.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-            MainActor.assumeIsolated { self?.askToBeActive() }
-        }
+        MainLoop.run(after: 0.05) { [weak self] in self?.askToBeActive() }
     }
 
     /// Looks for things to suggest while you can already select; they show up when found.
-    private func findSuggestions(windows: [SnapSuggestions.WindowArea]) {
+    private func findSuggestions(windows: [SnapSuggestions.WindowArea], missionControl: Bool) {
+        if missionControl {
+            for (i, d) in displays.enumerated() {
+                suggestions[i] = SnapSuggestions.missionControlWindows(windows, on: d.frame)
+            }
+            render()
+            return
+        }
         for (i, d) in displays.enumerated() {
             let image = d.image, scale = d.scale, frame = d.frame
             let usable = NSScreen.screens.first { $0.frame == frame }?.visibleFrame ?? frame
-            Task { [weak self] in
-                let found = await Task.detached(priority: .userInitiated) {
-                    SnapSuggestions.find(in: image, scale: scale, display: frame, usable: usable, windows: windows)
-                }.value
-                guard let self, !self.finished else { return }
-                self.suggestions[i] = found
-                self.render()
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let found = SnapSuggestions.find(in: image, scale: scale, display: frame, usable: usable, windows: windows)
+                MainLoop.run {
+                    guard let self, !self.finished else { return }
+                    self.suggestions[i] = found.map { SnapSuggestions.Area(frame: $0) }
+                    self.render()
+                }
             }
         }
     }
@@ -371,9 +389,11 @@ final class CaptureController {
             NSApp.yieldActivation(to: app)
             app.activate(options: [])
         }
+        // An alert that was open gets its keys back.
+        NSApp.modalWindow?.makeKeyAndOrderFront(nil)
         guard !tucked.isEmpty else { return }
         // Put Settings etc. back in their old place once the other app has come forward.
-        DispatchQueue.main.asyncAfter(deadline: .now() + (app == nil ? 0 : 0.25)) {
+        MainLoop.run(after: app == nil ? 0 : 0.25) {
             // Front to back, so a window that was behind another of ours goes back below it.
             for t in tucked.sorted(by: { $0.depth < $1.depth }) {
                 let onScreen = ((CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
@@ -423,6 +443,7 @@ final class CaptureController {
             lastMoveEvent = ProcessInfo.processInfo.systemUptime
             move(to: location(of: event))
         case .leftMouseDown:
+            guard event.timestamp > ignoreClicksBefore else { break }        // `poll` had it already
             press(at: location(of: event), clicks: event.clickCount, flags: event.modifierFlags)
         case .leftMouseUp:
             letGo(flags: event.modifierFlags)
@@ -473,6 +494,7 @@ final class CaptureController {
         pendingExit = nil
         drag = .none
         selection = nil
+        selectedWindow = nil
         armed = .screenshot
         buttonDown = CGEventSource.buttonState(.combinedSessionState, button: .left)
         missedTicks = 0
@@ -540,7 +562,7 @@ final class CaptureController {
     /// Reads the button, pointer and held keys straight from the hardware state, many times a
     /// second, and fills in whatever the events missed. macOS can keep events from the overlay:
     /// it swallows the click that makes macscr active, for example, and sends key changes to
-    /// another app until then.
+    /// another app until then. In Mission Control hardly any of them get here.
     private func poll() {
         guard !finished else { return }
         let state = CGEventSourceStateID.combinedSessionState
@@ -554,28 +576,56 @@ final class CaptureController {
         if selectingText {
             // The button belongs to the text selection view now. Copied (also from its menu)? Done.
             if let text = textPicker?.copiedText { finishCopying(text) }
+            pressesSeen = Self.pressCount
             return
+        }
+
+        // Esc that went to something else.
+        if !CGEventSource.keyState(state, key: 53) {
+            escTicks = 0
+        } else if escTicks >= 0 {
+            escTicks += 1
+            if escTicks >= 4, flags.intersection(relevant).isEmpty {
+                finish(with: nil, scale: 1, action: .screenshot)
+                return
+            }
         }
 
         let down = CGEventSource.buttonState(state, button: .left)
         let pointer = NSEvent.mouseLocation
         // Give the real event a moment to arrive first.
         missedTicks = down == buttonDown ? 0 : missedTicks + 1
-        if missedTicks >= 3 {
+        // A click so short that the button was never seen down.
+        let unseen = Self.pressCount &- pressesSeen
+        unseenTicks = unseen > 0 && !down && !buttonDown ? unseenTicks + 1 : 0
+        if unseenTicks >= 5 {
+            let again = unseen > 1 || ProcessInfo.processInfo.systemUptime - lastPress < NSEvent.doubleClickInterval
+            ignoreClicksBefore = ProcessInfo.processInfo.systemUptime
+            press(at: pointer, clicks: again ? 2 : 1, flags: flags)
+            letGo(flags: flags)
+            pressesSeen = Self.pressCount
+            unseenTicks = 0
+        } else if missedTicks >= 3 {
             if down {
                 let again = ProcessInfo.processInfo.systemUptime - lastPress < NSEvent.doubleClickInterval
                 press(at: pointer, clicks: again ? 2 : 1, flags: flags)
             } else {
                 letGo(flags: flags)
             }
-        } else if down, buttonDown, drag.isActive,
+        } else if down == buttonDown,
                   ProcessInfo.processInfo.systemUptime - lastMoveEvent > 0.04, hypot(pointer.x - cursor.x, pointer.y - cursor.y) >= 1 {
             move(to: pointer)
         }
     }
 
+    private static var pressCount: UInt32 {
+        CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDown)
+    }
+
     private func press(at p: NSPoint, clicks: Int, flags: NSEvent.ModifierFlags) {
+        guard !capturingWindow else { pressesSeen = Self.pressCount; return }
         guard !buttonDown else { return }           // already handled by `poll`
+        pressesSeen = Self.pressCount
         buttonDown = true
         missedTicks = 0
         lastPress = ProcessInfo.processInfo.systemUptime
@@ -617,6 +667,7 @@ final class CaptureController {
             let dx = min(max(p.x - start.x, f.minX - b.minX), f.maxX - b.maxX)
             let dy = min(max(p.y - start.y, f.minY - b.minY), f.maxY - b.maxY)
             selection = (sel.index, original.offsetBy(dx: dx, dy: dy))
+            if dx != 0 || dy != 0 { selectedWindow = nil }
         case .none:
             if index(containing: p) == nil {
                 p = clamp(p, to: displays[currentIndex(for: cursor)].frame)
@@ -642,6 +693,7 @@ final class CaptureController {
             // Double-click: the whole display.
             drag = .none
             selection = (idx, .rect(displays[idx].frame))
+            selectedWindow = nil
             armed = action(for: flags)
             if instaSnap {
                 commit()
@@ -655,6 +707,7 @@ final class CaptureController {
         if !instaSnap, let sel = selection, sel.index == idx, sel.shape.contains(cursor) {
             drag = .moving(original: sel.shape, mouseStart: cursor)
         } else {
+            selectedWindow = nil
             if freeform {
                 selection = (idx, .lasso([cursor]))
                 drag = .creatingLasso
@@ -681,24 +734,21 @@ final class CaptureController {
             } else if let p = lastClickPoint, let sel = selection,
                       let area = SnapSuggestions.suggestion(at: p, in: suggestions[sel.index] ?? []) {
                 // A tap on a suggestion takes it. Wait briefly for a double-click (whole screen).
-                selection = (sel.index, .rect(area))
+                selection = (sel.index, .rect(area.frame))
+                selectedWindow = area.window
                 if instaSnap {
-                    let work = DispatchWorkItem { [weak self] in
-                        MainActor.assumeIsolated { self?.commit() }
+                    pendingExit = MainLoop.run(after: min(0.25, NSEvent.doubleClickInterval)) { [weak self] in
+                        self?.commit()
                     }
-                    pendingExit = work
-                    DispatchQueue.main.asyncAfter(deadline: .now() + min(0.25, NSEvent.doubleClickInterval), execute: work)
                 }
             } else {
                 // A tap on empty space closes the overlay. Wait for the double-click
                 // window first, since a second click means "whole screen".
                 selection = nil
                 armed = .screenshot
-                let work = DispatchWorkItem { [weak self] in
-                    MainActor.assumeIsolated { self?.finish(with: nil, scale: 1, action: .screenshot) }
+                pendingExit = MainLoop.run(after: NSEvent.doubleClickInterval) { [weak self] in
+                    self?.finish(with: nil, scale: 1, action: .screenshot)
                 }
-                pendingExit = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + NSEvent.doubleClickInterval, execute: work)
             }
         }
         render()
@@ -737,7 +787,7 @@ final class CaptureController {
     }
 
     private func commit() {
-        guard let sel = selection, sel.shape.isUsable else { return }
+        guard !finished, !capturingWindow, let sel = selection, sel.shape.isUsable else { return }
         let d = displays[sel.index]
         let local = sel.shape.offsetBy(dx: -d.frame.minX, dy: -d.frame.minY)
         let screen = NSScreen.screens.first(where: { $0.frame == d.frame })
@@ -747,8 +797,25 @@ final class CaptureController {
             finish(with: nil, scale: 1, action: .record, screen: screen, area: local.bounds)
             return
         }
-        finish(with: Self.crop(d.image, frameSize: d.frame.size, shape: local), scale: d.scale,
-               action: armed, screen: screen)
+        let onScreen = Self.crop(d.image, frameSize: d.frame.size, shape: local)
+        guard let window = selectedWindow else {
+            finish(with: onScreen, scale: d.scale, action: armed, screen: screen)
+            return
+        }
+        // A window in Mission Control: get the real one instead of the small picture of it.
+        capturingWindow = true
+        let action = armed
+        let canvas = CGSize(width: (displays.map { $0.frame.width * $0.scale }.max() ?? 0) * 1.25,
+                            height: (displays.map { $0.frame.height * $0.scale }.max() ?? 0) * 1.25)
+        // A window of our own was tucked away; it has to be on screen (behind the overlay) again.
+        tucked.first { $0.window.windowNumber == Int(window) }?.window.orderFrontRegardless()
+        MainLoop.run(after: 2) { [weak self] in         // macOS doesn't answer: use what's on screen
+            self?.finish(with: onScreen, scale: d.scale, action: action, screen: screen)
+        }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let image = await WindowShot.capture(window, canvas: canvas)
+            MainLoop.run { self?.finish(with: image ?? onScreen, scale: d.scale, action: action, screen: screen) }
+        }
     }
 
     /// Crops the frozen screen to the selection. Freeform selections become a PNG
@@ -843,11 +910,12 @@ final class CaptureController {
             if let sel = selection, sel.index == i {
                 local = sel.shape.offsetBy(dx: -origin.x, dy: -origin.y)
             } else if let hovered, i == cursorIndex {
-                local = .rect(hovered.offsetBy(dx: -origin.x, dy: -origin.y))
+                local = .rect(hovered.frame.offsetBy(dx: -origin.x, dy: -origin.y))
             }
-            d.view.showSuggestions(suggesting ? (suggestions[i] ?? []).map { $0.offsetBy(dx: -origin.x, dy: -origin.y) } : [])
+            d.view.showSuggestions(suggesting ? (suggestions[i] ?? []).map { $0.frame.offsetBy(dx: -origin.x, dy: -origin.y) } : [])
             d.view.update(selection: local, drawing: drawingLasso,
-                          action: held, dimmed: !selectingText, hint: i == cursorIndex ? hint : nil)
+                          action: held, dimmed: !selectingText,
+                          label: held != .record && (hovered?.window ?? selectedWindow) != nil ? "Whole window, full size" : nil, hint: i == cursorIndex ? hint : nil)
         }
     }
 
@@ -858,38 +926,61 @@ final class CaptureController {
     private static var cachedContent: SCShareableContent?
     private static var screenObserver: NSObjectProtocol?
 
-    private static func shareableContent(refresh: Bool) async throws -> SCShareableContent {
+    /// Grabs every display and calls `done` on the main thread. Doesn't need the main queue in
+    /// between (see `MainLoop`).
+    private static func captureAllScreens(done: @escaping @MainActor (Result<[(NSScreen, CGImage)], Error>) -> Void) {
         if screenObserver == nil {
             screenObserver = NotificationCenter.default.addObserver(
-                forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+                forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: nil
             ) { _ in
-                MainActor.assumeIsolated { CaptureController.cachedContent = nil }
+                MainLoop.run { CaptureController.cachedContent = nil }
             }
         }
-        if !refresh, let cached = cachedContent { return cached }
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        cachedContent = content
-        return content
-    }
-
-    private static func captureAllScreens() async throws -> [(NSScreen, CGImage)] {
-        do {
-            return try await captureAllScreens(content: try await shareableContent(refresh: false))
-        } catch {
-            // The cached list may be stale (display unplugged, etc.): try once with a fresh one.
-            return try await captureAllScreens(content: try await shareableContent(refresh: true))
+        let screens = NSScreen.screens
+        let targets = screens.map { Target(id: $0.displayID, size: $0.frame.size, scale: $0.backingScaleFactor) }
+        let cached = cachedContent
+        Task.detached(priority: .userInitiated) {
+            do {
+                var content: SCShareableContent
+                var images: [Int: CGImage]
+                do {
+                    if let cached { content = cached } else { content = try await freshContent() }
+                    images = try await capture(targets, content: content)
+                } catch {
+                    // The cached list may be stale (display unplugged, etc.): try once with a fresh one.
+                    content = try await freshContent()
+                    images = try await capture(targets, content: content)
+                }
+                let used = content, grabbed = images
+                MainLoop.run {
+                    cachedContent = used
+                    done(.success(screens.indices.compactMap { i in grabbed[i].map { (screens[i], $0) } }))
+                }
+            } catch {
+                MainLoop.run { done(.failure(error)) }
+            }
         }
     }
 
-    private static func captureAllScreens(content: SCShareableContent) async throws -> [(NSScreen, CGImage)] {
-        let screens = NSScreen.screens
+    private struct Target: Sendable {
+        let id: CGDirectDisplayID?
+        let size: CGSize
+        let scale: CGFloat
+    }
+
+    private nonisolated static func freshContent() async throws -> SCShareableContent {
+        try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+    }
+
+    /// The pictures, by index in `targets`.
+    private nonisolated static func capture(_ targets: [Target], content: SCShareableContent) async throws -> [Int: CGImage] {
         var jobs: [(index: Int, filter: SCContentFilter, config: SCStreamConfiguration)] = []
-        for (i, screen) in screens.enumerated() {
-            guard let id = screen.displayID,
+        for (i, target) in targets.enumerated() {
+            guard let id = target.id,
                   let display = content.displays.first(where: { $0.displayID == id }) else { continue }
             let config = SCStreamConfiguration()
-            config.width = Int(screen.frame.width * screen.backingScaleFactor)
-            config.height = Int(screen.frame.height * screen.backingScaleFactor)
+            config.width = Int(target.size.width * target.scale)
+            config.height = Int(target.size.height * target.scale)
             config.showsCursor = false
             config.captureResolution = .best
             jobs.append((i, SCContentFilter(display: display, excludingWindows: []), config))
@@ -909,7 +1000,7 @@ final class CaptureController {
                 images[index] = image
             }
         }
-        return jobs.compactMap { job in images[job.index].map { (screens[job.index], $0) } }
+        return images
     }
 
     private enum CaptureError: Error { case noDisplays }
@@ -924,6 +1015,7 @@ final class CaptureController {
 final class OverlayWindow: NSWindow {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+    override var worksWhenModal: Bool { true }          // also while an alert of ours is open
 }
 
 /// Rounded dark label with white text.
@@ -1073,7 +1165,7 @@ final class OverlayView: NSView {
         }
     }
 
-    func update(selection: SelectionShape?, drawing: Bool, action: CaptureAction, dimmed: Bool, hint: String?) {
+    func update(selection: SelectionShape?, drawing: Bool, action: CaptureAction, dimmed: Bool, label: String?, hint: String?) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
@@ -1094,7 +1186,7 @@ final class OverlayView: NSView {
 
             let b = shape.bounds
             if b.width >= 1 && b.height >= 1 {
-                let size = sizeLabel.setText("\(Int((b.width * scale).rounded())) × \(Int((b.height * scale).rounded()))")
+                let size = sizeLabel.setText(label ?? "\(Int((b.width * scale).rounded())) × \(Int((b.height * scale).rounded()))")
                 var origin = CGPoint(x: b.minX, y: b.minY - size.height - 6)
                 if origin.y < 2 { origin.y = b.minY + 6 }
                 origin.x = min(max(origin.x, 2), bounds.maxX - size.width - 2)

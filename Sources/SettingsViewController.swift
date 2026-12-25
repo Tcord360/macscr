@@ -152,7 +152,7 @@ final class SettingsViewController: NSViewController {
     private let suggestBox = NSButton(checkboxWithTitle: "Snap suggestions: click an outlined area to capture it",
                                       target: nil, action: nil)
     private let suggestHelp = NSTextField(wrappingLabelWithString:
-        "Outlines windows and the photos, videos and cards in them. You can still drag your own area.")
+        "Outlines windows and the photos, videos and cards in them. In Mission Control, click a window to capture all of it at full size. You can still drag your own area.")
 
     private let modeControl = NSSegmentedControl(labels: ["Rectangle", "Freeform"],
                                                  trackingMode: .selectOne, target: nil, action: nil)

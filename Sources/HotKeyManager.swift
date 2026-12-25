@@ -102,10 +102,8 @@ enum MenuWatcher {
     private static func lookForMenuSoon() {
         guard manager?.registered != nil else { return }
         for delay in [0.15, 0.5] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                MainActor.assumeIsolated {
-                    if timer == nil, isMenuOnScreen { watch() }
-                }
+            MainLoop.run(after: delay) {
+                if timer == nil, isMenuOnScreen { watch() }
             }
         }
     }

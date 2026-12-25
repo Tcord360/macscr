@@ -21,7 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupStatusItem()
 
         hotKey.onTrigger = { [weak self] in
-            Task { @MainActor in self?.startCapture() }
+            MainLoop.run { self?.startCapture() }
         }
         updateHotKey()
 
@@ -208,6 +208,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let controller = CaptureController()
         controller.onFinish = { [weak self] in self?.capture = nil }
         capture = controller
-        Task { await controller.start() }
+        controller.start()
     }
 }

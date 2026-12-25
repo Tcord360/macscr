@@ -29,7 +29,7 @@ final class ScreenshotTool: NSObject, MacModPlugin {
         AppDefaults.store = UserDefaults(suiteName: "com.tcord360.macscr") ?? .standard
         Settings.registerDefaults()
         hotKey.onTrigger = { [weak self] in
-            Task { @MainActor in self?.startCapture() }
+            MainLoop.run { self?.startCapture() }
         }
     }
 
@@ -146,6 +146,6 @@ final class ScreenshotTool: NSObject, MacModPlugin {
         let controller = CaptureController()
         controller.onFinish = { [weak self] in self?.capture = nil }
         capture = controller
-        Task { await controller.start() }
+        controller.start()
     }
 }

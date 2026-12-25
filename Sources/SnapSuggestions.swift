@@ -5,7 +5,14 @@ import Cocoa
 enum SnapSuggestions {
     /// A window as it was when the screen was frozen, front to back. Global Cocoa coordinates.
     struct WindowArea {
+        let id: CGWindowID
         let frame: NSRect
+    }
+
+    /// Something to click. In Mission Control it's a whole window, captured at its real size.
+    struct Area {
+        let frame: NSRect
+        var window: CGWindowID? = nil
     }
 
     private static let minimumSize = CGSize(width: 90, height: 60)       // points
@@ -14,18 +21,41 @@ enum SnapSuggestions {
     // MARK: Windows
 
     /// Call right when the screens are grabbed, before the overlay is in the list.
-    static func windowsOnScreen() -> [WindowArea] {
+    /// In Mission Control, the frames are those of the small windows you see.
+    static func windowsOnScreen() -> (windows: [WindowArea], missionControl: Bool) {
         guard let main = NSScreen.screens.first?.frame,
               let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                                    kCGNullWindowID) as? [[String: Any]] else { return [] }
+                                                    kCGNullWindowID) as? [[String: Any]] else { return ([], false) }
         let menuLevel = NSWindow.Level.popUpMenu.rawValue
-        return list.compactMap { info in
+        // While Mission Control is open, the Dock covers the screen with a window below its own level.
+        let dockLevel = Int(CGWindowLevelForKey(.dockWindow))
+        let missionControl = list.contains { info in
+            guard info[kCGWindowOwnerName as String] as? String == "Dock",
+                  let layer = info[kCGWindowLayer as String] as? Int, (1..<dockLevel).contains(layer),
+                  let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+                  let r = CGRect(dictionaryRepresentation: bounds) else { return false }
+            return NSScreen.screens.contains { $0.frame.width == r.width && $0.frame.height == r.height }
+        }
+        let windows: [WindowArea] = list.compactMap { info in
             guard let layer = info[kCGWindowLayer as String] as? Int,
-                  (0..<20).contains(layer) || layer == menuLevel,        // not the Dock or the menu bar
+                  info[kCGWindowOwnerName as String] as? String != "Dock",
+                  let id = info[kCGWindowNumber as String] as? CGWindowID,
+                  (0..<dockLevel).contains(layer) || layer == menuLevel,        // not the Dock or the menu bar
                   (info[kCGWindowAlpha as String] as? Double ?? 1) > 0.1,
                   let bounds = info[kCGWindowBounds as String] as? NSDictionary,
                   let r = CGRect(dictionaryRepresentation: bounds) else { return nil }
-            return WindowArea(frame: NSRect(x: r.minX, y: main.maxY - r.maxY, width: r.width, height: r.height))
+            let frame = NSRect(x: r.minX, y: main.maxY - r.maxY, width: r.width, height: r.height)
+            return WindowArea(id: id, frame: frame)
+        }
+        return (windows, missionControl)
+    }
+
+    /// The small windows Mission Control shows on a display.
+    static func missionControlWindows(_ windows: [WindowArea], on display: NSRect) -> [Area] {
+        windows.compactMap { w in
+            let r = w.frame.intersection(display)
+            guard r.width >= 24, r.height >= 24 else { return nil }
+            return Area(frame: r, window: w.id)
         }
     }
 
@@ -88,8 +118,8 @@ enum SnapSuggestions {
     }
 
     /// The suggestion for a click at `p`: the smallest one there.
-    static func suggestion(at p: NSPoint, in areas: [NSRect]) -> NSRect? {
-        areas.filter { $0.contains(p) }.min { area($0) < area($1) }
+    static func suggestion(at p: NSPoint, in areas: [Area]) -> Area? {
+        areas.filter { $0.frame.contains(p) }.min { area($0.frame) < area($1.frame) }
     }
 
     // MARK: Areas in the picture

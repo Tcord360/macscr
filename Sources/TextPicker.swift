@@ -102,11 +102,9 @@ final class TextPicker {
         pill.onClick = { [weak pill] in pill?.close() }
         let line = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         pill.show("Copied: " + (line.count > 50 ? line.prefix(50).trimmingCharacters(in: .whitespaces) + "…" : line), dot: false)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-            MainActor.assumeIsolated {
-                pill.close()
-                if self.pill === pill { self.pill = nil }
-            }
+        MainLoop.run(after: 2) {
+            pill.close()
+            if self.pill === pill { self.pill = nil }
         }
     }
 }
