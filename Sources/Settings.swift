@@ -107,6 +107,7 @@ enum Settings {
         defaults.register(defaults: [
             "enabled": true,
             "instaSnap": true,
+            "snapSuggestions": true,
             "copyToClipboard": true,
             "saveToFolder": false,
             "showMenuBarIcon": true,
@@ -164,6 +165,12 @@ enum Settings {
     static var instaSnap: Bool {
         get { defaults.bool(forKey: "instaSnap") }
         set { setBool(newValue, forKey: "instaSnap") }
+    }
+
+    /// Outline windows, photos, cards etc. that you can capture with one click.
+    static var snapSuggestions: Bool {
+        get { defaults.bool(forKey: "snapSuggestions") }
+        set { setBool(newValue, forKey: "snapSuggestions") }
     }
 
     static var copyToClipboard: Bool {

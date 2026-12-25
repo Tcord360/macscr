@@ -149,6 +149,11 @@ final class SettingsViewController: NSViewController {
     private let confirmReset = NSButton(title: "Reset to ↩", target: nil, action: nil)
     private let confirmHelp = NSTextField(labelWithString: "Press this key to save/copy the selection.")
 
+    private let suggestBox = NSButton(checkboxWithTitle: "Snap suggestions: click an outlined area to capture it",
+                                      target: nil, action: nil)
+    private let suggestHelp = NSTextField(wrappingLabelWithString:
+        "Outlines windows and the photos, videos and cards in them. You can still drag your own area.")
+
     private let modeControl = NSSegmentedControl(labels: ["Rectangle", "Freeform"],
                                                  trackingMode: .selectOne, target: nil, action: nil)
     private let modeHelp = NSTextField(labelWithString: "")
@@ -210,6 +215,7 @@ final class SettingsViewController: NSViewController {
 
         for (box, sel) in [(enabledBox, #selector(toggleEnabled)), (loginBox, #selector(toggleLogin)),
                            (iconBox, #selector(toggleIcon)), (instaBox, #selector(toggleInsta)),
+                           (suggestBox, #selector(toggleSuggestions)),
                            (copyBox, #selector(toggleCopy)), (saveBox, #selector(toggleSave))] {
             box.target = self
             box.action = sel
@@ -236,10 +242,11 @@ final class SettingsViewController: NSViewController {
         searchControl.action = #selector(searchChanged)
         recordKeyRecorder.onChange = { Settings.recordKey = $0 }
         let recordReset = NSButton(title: "Reset to ⇧", target: self, action: #selector(resetRecordKey))
-        for help in [modeHelp, searchHelp, recordHelp, textHelp] {
+        for help in [modeHelp, suggestHelp, searchHelp, recordHelp, textHelp] {
             help.textColor = .secondaryLabelColor
             help.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         }
+        suggestHelp.preferredMaxLayoutWidth = 360
         searchHelp.preferredMaxLayoutWidth = 360
         recordHelp.preferredMaxLayoutWidth = 360
         textHelp.preferredMaxLayoutWidth = 360
@@ -258,6 +265,8 @@ final class SettingsViewController: NSViewController {
             [label("Capture"), instaBox],                                     // 7
             [empty, row([confirmRecorder, confirmReset])],                    // 8
             [empty, confirmHelp],                                             // 9
+            [empty, suggestBox],
+            [empty, suggestHelp],
             [label("⌘ Search"), searchControl],                               // 10
             [empty, searchHelp],                                              // 11
             [label("Record video"), row([recordKeyRecorder, recordReset])],   // 12
@@ -273,7 +282,7 @@ final class SettingsViewController: NSViewController {
         grid.rowSpacing = 8
         grid.columnSpacing = 12
         let shift = generalRows.count - 3
-        for i in [3, 4, 6, 9, 11, 13, 14, 17] { grid.row(at: i + shift).topPadding = 14 }
+        for i in [3, 4, 6, 9, 11, 13, 15, 16, 19] { grid.row(at: i + shift).topPadding = 14 }
         grid.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(grid)
 
@@ -294,6 +303,7 @@ final class SettingsViewController: NSViewController {
 
         let insta = Settings.instaSnap
         instaBox.state = insta ? .on : .off
+        suggestBox.state = Settings.snapSuggestions ? .on : .off
         confirmRecorder.shortcut = Settings.confirmKey
         confirmRecorder.isEnabled = !insta
         confirmReset.isEnabled = !insta
@@ -352,6 +362,7 @@ final class SettingsViewController: NSViewController {
     @objc private func toggleLogin() { LoginItem.set(loginBox.state == .on) }
     @objc private func toggleIcon() { Settings.showMenuBarIcon = (iconBox.state == .on) }
     @objc private func toggleInsta() { Settings.instaSnap = (instaBox.state == .on) }
+    @objc private func toggleSuggestions() { Settings.snapSuggestions = (suggestBox.state == .on) }
     @objc private func modeChanged() {
         Settings.selectionMode = modeControl.selectedSegment == 1 ? .freeform : .rectangle
     }

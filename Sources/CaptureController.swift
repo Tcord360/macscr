@@ -116,6 +116,8 @@ final class CaptureController {
     private var recordKeyDown = false                            // record key is down (if it isn't a modifier)
     private var currentFlags: NSEvent.ModifierFlags = []
 
+    private var suggestions: [Int: [NSRect]] = [:]               // per display, global coords
+
     private var instaSnap = true
     private var freeform = false
     private var searchProvider = SearchProvider.googleLens
@@ -173,6 +175,8 @@ final class CaptureController {
             onFinish?()
             return
         }
+
+        let openWindows = Settings.snapSuggestions ? SnapSuggestions.windowsOnScreen() : nil
 
         // An open menu is in the frozen picture now, so it can close.
         MenuWatcher.closeOwnMenus()
@@ -247,9 +251,26 @@ final class CaptureController {
         ]
         activeChanged()
         displays.forEach { $0.view.playIntro() }
+        if let openWindows { findSuggestions(windows: openWindows) }
         // macOS can refuse the first request; ask again now that the overlay is showing.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
             MainActor.assumeIsolated { self?.askToBeActive() }
+        }
+    }
+
+    /// Looks for things to suggest while you can already select; they show up when found.
+    private func findSuggestions(windows: [SnapSuggestions.WindowArea]) {
+        for (i, d) in displays.enumerated() {
+            let image = d.image, scale = d.scale, frame = d.frame
+            let usable = NSScreen.screens.first { $0.frame == frame }?.visibleFrame ?? frame
+            Task { [weak self] in
+                let found = await Task.detached(priority: .userInitiated) {
+                    SnapSuggestions.find(in: image, scale: scale, display: frame, usable: usable, windows: windows)
+                }.value
+                guard let self, !self.finished else { return }
+                self.suggestions[i] = found
+                self.render()
+            }
         }
     }
 
@@ -657,6 +678,17 @@ final class CaptureController {
                     commit()
                     return
                 }
+            } else if let p = lastClickPoint, let sel = selection,
+                      let area = SnapSuggestions.suggestion(at: p, in: suggestions[sel.index] ?? []) {
+                // A tap on a suggestion takes it. Wait briefly for a double-click (whole screen).
+                selection = (sel.index, .rect(area))
+                if instaSnap {
+                    let work = DispatchWorkItem { [weak self] in
+                        MainActor.assumeIsolated { self?.commit() }
+                    }
+                    pendingExit = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + min(0.25, NSEvent.doubleClickInterval), execute: work)
+                }
             } else {
                 // A tap on empty space closes the overlay. Wait for the double-click
                 // window first, since a second click means "whole screen".
@@ -794,8 +826,13 @@ final class CaptureController {
             let text = recordKey == .option ? "" : "⌥ to select text  ·  "
             hint = hasSelection
                 ? "Press \(confirm) to capture  ·  ⌘\(confirm) to search  ·  \(recordKey.label)\(confirm) to record  ·  \(text)drag inside to move  ·  Esc to cancel"
-                : "Drag to select  ·  double-click for full screen  ·  Esc to cancel"
+                : "Drag to select\(suggestions.values.contains { !$0.isEmpty } ? " or click an outlined area" : "")  ·  double-click for full screen  ·  Esc to cancel"
         }
+
+        // What a click would take, shown like a selection.
+        let suggesting = !dragging && !selectingText
+        let hovered = suggesting && selection == nil
+            ? SnapSuggestions.suggestion(at: cursor, in: suggestions[cursorIndex] ?? []) : nil
 
         let drawingLasso: Bool
         if case .creatingLasso = drag { drawingLasso = true } else { drawingLasso = false }
@@ -805,7 +842,10 @@ final class CaptureController {
             var local: SelectionShape? = nil
             if let sel = selection, sel.index == i {
                 local = sel.shape.offsetBy(dx: -origin.x, dy: -origin.y)
+            } else if let hovered, i == cursorIndex {
+                local = .rect(hovered.offsetBy(dx: -origin.x, dy: -origin.y))
             }
+            d.view.showSuggestions(suggesting ? (suggestions[i] ?? []).map { $0.offsetBy(dx: -origin.x, dy: -origin.y) } : [])
             d.view.update(selection: local, drawing: drawingLasso,
                           action: held, dimmed: !selectingText, hint: i == cursorIndex ? hint : nil)
         }
@@ -932,6 +972,8 @@ final class PillLayer: CALayer {
 final class OverlayView: NSView {
     private let scale: CGFloat
     private let dimLayer = CAShapeLayer()
+    private let suggestionLayer = CAShapeLayer()
+    private var shownSuggestions: [NSRect] = []
     private let borderLayer = CAShapeLayer()
     private let sizeLabel: PillLayer
     private let hintLabel: PillLayer
@@ -960,6 +1002,13 @@ final class OverlayView: NSView {
         dimLayer.fillColor = NSColor.black.withAlphaComponent(0.45).cgColor
         root.addSublayer(dimLayer)
 
+        suggestionLayer.frame = bounds
+        suggestionLayer.fillColor = nil
+        suggestionLayer.strokeColor = NSColor.white.withAlphaComponent(0.45).cgColor
+        suggestionLayer.lineWidth = 1
+        suggestionLayer.contentsScale = scale
+        root.addSublayer(suggestionLayer)
+
         borderLayer.frame = bounds
         borderLayer.fillColor = nil
         borderLayer.strokeColor = NSColor.white.withAlphaComponent(0.9).cgColor
@@ -971,7 +1020,7 @@ final class OverlayView: NSView {
         root.addSublayer(sizeLabel)
         root.addSublayer(hintLabel)
 
-        for l in [dimLayer, borderLayer] as [CALayer] { l.actions = still }
+        for l in [dimLayer, suggestionLayer, borderLayer] as [CALayer] { l.actions = still }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
@@ -992,6 +1041,26 @@ final class OverlayView: NSView {
         fadeIn.duration = 0.22
         fadeIn.timingFunction = CAMediaTimingFunction(name: .easeOut)
         dimLayer.add(fadeIn, forKey: "intro")
+    }
+
+    /// Thin outlines around the areas you can click.
+    func showSuggestions(_ areas: [NSRect]) {
+        guard areas != shownSuggestions else { return }
+        let appearing = shownSuggestions.isEmpty
+        shownSuggestions = areas
+        let path = CGMutablePath()
+        for r in areas { path.addPath(outline(for: .rect(r), closed: true)) }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        suggestionLayer.path = path
+        CATransaction.commit()
+        if appearing {
+            let fadeIn = CABasicAnimation(keyPath: "opacity")
+            fadeIn.fromValue = 0
+            fadeIn.toValue = 1
+            fadeIn.duration = 0.2
+            suggestionLayer.add(fadeIn, forKey: "appear")
+        }
     }
 
     private func outline(for shape: SelectionShape, closed: Bool) -> CGPath {
