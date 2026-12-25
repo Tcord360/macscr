@@ -50,11 +50,26 @@ enum SnapSuggestions {
         return (windows, missionControl)
     }
 
+    /// The windows that have something to see, with frames that fit it. `parts` is from
+    /// `WindowShot.visibleParts`. Mission Control's small frames are kept as they are.
+    static func visible(_ windows: [WindowArea], parts: [CGWindowID: CGRect?], trim: Bool) -> [WindowArea] {
+        windows.compactMap { window in
+            guard let entry = parts[window.id] else { return window }
+            guard let part = entry else { return nil }
+            guard trim else { return window }
+            let f = window.frame
+            return WindowArea(id: window.id, frame: NSRect(
+                x: f.minX + (part.minX * f.width).rounded(), y: f.maxY - (part.maxY * f.height).rounded(),
+                width: (part.width * f.width).rounded(), height: (part.height * f.height).rounded()))
+        }
+    }
+
     /// The small windows Mission Control shows on a display.
     static func missionControlWindows(_ windows: [WindowArea], on display: NSRect) -> [Area] {
         windows.compactMap { w in
             let r = w.frame.intersection(display)
-            guard r.width >= 24, r.height >= 24 else { return nil }
+            // Nothing is shown screen-sized there: that's something lying over it.
+            guard r.width >= 24, r.height >= 24, area(r) < area(display) * 0.92 else { return nil }
             return Area(frame: r, window: w.id)
         }
     }

@@ -271,21 +271,21 @@ final class CaptureController {
 
     /// Looks for things to suggest while you can already select; they show up when found.
     private func findSuggestions(windows: [SnapSuggestions.WindowArea], missionControl: Bool) {
-        if missionControl {
-            for (i, d) in displays.enumerated() {
-                suggestions[i] = SnapSuggestions.missionControlWindows(windows, on: d.frame)
-            }
-            render()
-            return
+        let screens = displays.map { d in
+            (image: d.image, scale: d.scale, frame: d.frame,
+             usable: NSScreen.screens.first { $0.frame == d.frame }?.visibleFrame ?? d.frame)
         }
-        for (i, d) in displays.enumerated() {
-            let image = d.image, scale = d.scale, frame = d.frame
-            let usable = NSScreen.screens.first { $0.frame == frame }?.visibleFrame ?? frame
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let found = SnapSuggestions.find(in: image, scale: scale, display: frame, usable: usable, windows: windows)
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let parts = await WindowShot.visibleParts(of: windows.map { (id: $0.id, size: $0.frame.size) })
+            let shown = SnapSuggestions.visible(windows, parts: parts, trim: !missionControl)
+            for (i, d) in screens.enumerated() {
+                let found = missionControl
+                    ? SnapSuggestions.missionControlWindows(shown, on: d.frame)
+                    : SnapSuggestions.find(in: d.image, scale: d.scale, display: d.frame, usable: d.usable,
+                                           windows: shown).map { SnapSuggestions.Area(frame: $0) }
                 MainLoop.run {
                     guard let self, !self.finished else { return }
-                    self.suggestions[i] = found.map { SnapSuggestions.Area(frame: $0) }
+                    self.suggestions[i] = found
                     self.render()
                 }
             }
