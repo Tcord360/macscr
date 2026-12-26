@@ -1,0 +1,23 @@
+name: Smoke
+on:
+  push:
+    branches: [claude/cursor-smoke-test]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26-intel, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          mkdir -p out-new
+          for v in old new; do
+            src=Sources; [ $v = old ] && src=smoke/old/Sources
+            swiftc -O -swift-version 5 -target $(uname -m)-apple-macos14.0 $(ls $src/*.swift | grep -v /main.swift) smoke/main.swift -o smoke-$v
+          done
+          sw_vers
+          for v in old new; do echo "STATE ===== $v version"; ./smoke-$v "$PWD/out-new" 2>&1 | grep STATE || true; sleep 3; done
