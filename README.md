@@ -6,7 +6,7 @@ A small menu-bar screenshot tool for macOS 14 (Sonoma) or later.
 - **Insta Snap** (on by default): the shot is taken the moment you let go of the trackpad.
   Turn it off to adjust the box first (drag inside to move it), then press the
   confirm key (default **↩**) to save/copy.
-- **Snap suggestions** (on by default): macscr outlines windows and the photos, videos and cards in them. Click one to capture exactly that area, or drag your own as usual. Holding ⌘ or the record key works here too. In Mission Control, clicking a window captures that whole window at its real size.
+- **Snap suggestions** (on by default): macscr outlines windows and the photos, videos and cards in them. Click one to capture exactly that area, or drag your own as usual. Holding ⌘ or the record key works here too. For the whole screen, double-click an empty spot. In Mission Control, clicking a window captures that whole window at its real size.
 - **Double-click** selects the whole screen (with Insta Snap on, it captures it straight away).
 - **Selection modes** (Settings): Rectangle, or Freeform — draw any shape and the ends are joined when you let go (the outside is transparent).
 - **Hold ⇧ when you let go of the selection** (or while double-clicking, for the whole screen) to record a video instead. Stop with the capture shortcut or by clicking the timer at the top of the screen. Recordings are .mp4 files without sound, saved in the folder from Settings; you can pick another key there.

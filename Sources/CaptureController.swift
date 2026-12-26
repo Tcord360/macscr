@@ -135,6 +135,9 @@ final class CaptureController {
     private var pressesSeen: UInt32 = 0                          // how many presses macOS counted and we handled
     private var unseenTicks = 0
     private var ignoreClicksBefore: TimeInterval = 0
+    private var lastRelease: TimeInterval = 0
+    private var sawButtonUp = true                               // since the last release
+    private var lastPressWasPolled = false
     private var escTicks = 0
     private var lastMoveEvent: TimeInterval = 0
     private var activeObservers: [NSObjectProtocol] = []
@@ -444,6 +447,7 @@ final class CaptureController {
             move(to: location(of: event))
         case .leftMouseDown:
             guard event.timestamp > ignoreClicksBefore else { break }        // `poll` had it already
+            lastPressWasPolled = false
             press(at: location(of: event), clicks: event.clickCount, flags: event.modifierFlags)
         case .leftMouseUp:
             letGo(flags: event.modifierFlags)
@@ -595,22 +599,32 @@ final class CaptureController {
         let pointer = NSEvent.mouseLocation
         // Give the real event a moment to arrive first.
         missedTicks = down == buttonDown ? 0 : missedTicks + 1
+        // `poll` only presses for clicks that never arrive as events. Some apps (window or
+        // trackpad tools) pass clicks on a second time, so macOS counts more presses than
+        // arrive: that must not turn one click into a double-click (the whole screen).
+        let now = ProcessInfo.processInfo.systemUptime
+        if !down { sawButtonUp = true }
+        let quiet = now - lastRelease > 1 && pendingExit == nil
         // A click so short that the button was never seen down.
         let unseen = Self.pressCount &- pressesSeen
         unseenTicks = unseen > 0 && !down && !buttonDown ? unseenTicks + 1 : 0
         if unseenTicks >= 5 {
-            let again = unseen > 1 || ProcessInfo.processInfo.systemUptime - lastPress < NSEvent.doubleClickInterval
-            ignoreClicksBefore = ProcessInfo.processInfo.systemUptime
-            press(at: pointer, clicks: again ? 2 : 1, flags: flags)
-            letGo(flags: flags)
+            if quiet {
+                ignoreClicksBefore = now
+                press(at: pointer, clicks: 1, flags: flags)
+                letGo(flags: flags)
+            }
             pressesSeen = Self.pressCount
             unseenTicks = 0
         } else if missedTicks >= 3 {
-            if down {
-                let again = ProcessInfo.processInfo.systemUptime - lastPress < NSEvent.doubleClickInterval
-                press(at: pointer, clicks: again ? 2 : 1, flags: flags)
-            } else {
+            if !down {
                 letGo(flags: flags)
+            } else if sawButtonUp {
+                // Only two presses that both never arrived make a double-click here.
+                let again = lastPressWasPolled && now - lastPress < NSEvent.doubleClickInterval
+                ignoreClicksBefore = now
+                press(at: pointer, clicks: again ? 2 : 1, flags: flags)
+                lastPressWasPolled = true
             }
         } else if down == buttonDown,
                   ProcessInfo.processInfo.systemUptime - lastMoveEvent > 0.04, hypot(pointer.x - cursor.x, pointer.y - cursor.y) >= 1 {
@@ -636,6 +650,9 @@ final class CaptureController {
         guard buttonDown else { return }
         buttonDown = false
         missedTicks = 0
+        lastRelease = ProcessInfo.processInfo.systemUptime
+        sawButtonUp = false
+        pressesSeen = Self.pressCount
         mouseUp(flags: flags)
     }
 
@@ -733,13 +750,12 @@ final class CaptureController {
                 }
             } else if let p = lastClickPoint, let sel = selection,
                       let area = SnapSuggestions.suggestion(at: p, in: suggestions[sel.index] ?? []) {
-                // A tap on a suggestion takes it. Wait briefly for a double-click (whole screen).
+                // A tap on a suggestion takes it, at once: no second click can turn it into something else.
                 selection = (sel.index, .rect(area.frame))
                 selectedWindow = area.window
                 if instaSnap {
-                    pendingExit = MainLoop.run(after: min(0.25, NSEvent.doubleClickInterval)) { [weak self] in
-                        self?.commit()
-                    }
+                    commit()
+                    return
                 }
             } else {
                 // A tap on empty space closes the overlay. Wait for the double-click
