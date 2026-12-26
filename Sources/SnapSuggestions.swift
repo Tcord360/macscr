@@ -27,10 +27,12 @@ enum SnapSuggestions {
               let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                     kCGNullWindowID) as? [[String: Any]] else { return ([], false) }
         let menuLevel = NSWindow.Level.popUpMenu.rawValue
-        // While Mission Control is open, the Dock covers the screen with a window below its own level.
+        // While Mission Control is open, a screen-sized window below the Dock's level covers the
+        // screen: the Dock's own, or on macOS 27 WindowManager's.
+        let system = ["Dock", "WindowManager"]
         let dockLevel = Int(CGWindowLevelForKey(.dockWindow))
         let missionControl = list.contains { info in
-            guard info[kCGWindowOwnerName as String] as? String == "Dock",
+            guard system.contains(info[kCGWindowOwnerName as String] as? String ?? ""),
                   let layer = info[kCGWindowLayer as String] as? Int, (1..<dockLevel).contains(layer),
                   let bounds = info[kCGWindowBounds as String] as? NSDictionary,
                   let r = CGRect(dictionaryRepresentation: bounds) else { return false }
@@ -38,7 +40,7 @@ enum SnapSuggestions {
         }
         let windows: [WindowArea] = list.compactMap { info in
             guard let layer = info[kCGWindowLayer as String] as? Int,
-                  info[kCGWindowOwnerName as String] as? String != "Dock",
+                  !system.contains(info[kCGWindowOwnerName as String] as? String ?? ""),
                   let id = info[kCGWindowNumber as String] as? CGWindowID,
                   (0..<dockLevel).contains(layer) || layer == menuLevel,        // not the Dock or the menu bar
                   (info[kCGWindowAlpha as String] as? Double ?? 1) > 0.1,

@@ -54,6 +54,13 @@ var keep: [NSWindow] = []
     let w2 = NSWindow(contentRect: NSRect(x: 780, y: H - 400, width: 200, height: 160), styleMask: [.titled], backing: .buffered, defer: false)
     w2.title = "Small"; w2.orderFrontRegardless()
     keep = [w, w2]
+    // Big windows behind, so Mission Control has to shrink things.
+    let size = NSScreen.screens[0].visibleFrame.size
+    for i in 1...5 {
+        let o = NSWindow(contentRect: NSRect(x: 60 + CGFloat(i) * 30, y: 80 + CGFloat(i) * 10, width: size.width * 0.75, height: size.height * 0.75),
+                         styleMask: [.titled], backing: .buffered, defer: false)
+        o.title = "Big \(i)"; o.orderFrontRegardless(); o.order(.below, relativeTo: w.windowNumber); keep.append(o)
+    }
 }
 
 @MainActor func run() async {
@@ -102,14 +109,19 @@ var keep: [NSWindow] = []
         await nap(1.5); print("STATE", l, "double-click at the edge -> clip", clip()); cap?.cancel(); await nap(0.7)
         await mission(); dump(l + " mc"); await open(3)
         print("STATE", l, "mc areas", areas().count, "windows", areas().filter { $0.window != nil }.count)
+        for a in areas() where a.window != nil { print("STATE", l, "mc area", a.window!, Int(a.frame.minX), Int(H - a.frame.maxY), Int(a.frame.width), Int(a.frame.height)) }
+        shot(l + "_mc")
         if let t = areas().filter({ $0.window != nil }).max(by: { $0.frame.width < $1.frame.width }) {
             NSPasteboard.general.clearContents(); await click(t.frame.midX, H - t.frame.midY); await nap(3)
-            print("STATE", l, "mc thumbnail", Int(t.frame.width), Int(t.frame.height), "click -> clip", clip())
+            let real = real[t.window!]
+            print("STATE", l, "mc thumbnail", Int(t.frame.width), Int(t.frame.height), "click -> clip", clip(), "want", real.map { "\(Int($0.width * scale))x\(Int($0.height * scale))" } ?? "?")
         }
         cap?.cancel(); await nap(1); if SnapSuggestions.windowsOnScreen().missionControl { await mission() }
         await nap(1)
     }
     dump("normal")
+    var real: [CGWindowID: NSRect] = [:]
+    for w in SnapSuggestions.windowsOnScreen().windows { real[w.id] = w.frame }
     await cases("plain")
     // Like a window or trackpad tool: takes each click and passes a copy on.
     Thread.detachNewThread {
