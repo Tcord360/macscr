@@ -828,10 +828,20 @@ final class CaptureController {
                             height: (displays.map { $0.frame.height * $0.scale }.max() ?? 0) * 1.25)
         // A window of our own was tucked away; it has to be on screen (behind the overlay) again.
         tucked.first { $0.window.windowNumber == Int(window) }?.window.orderFrontRegardless()
-        MainLoop.run(after: 2) { [weak self] in         // macOS doesn't answer: use what's on screen
+        MainLoop.run(after: 4) { [weak self] in         // macOS doesn't answer: use what's on screen
             self?.finish(with: onScreen, scale: d.scale, action: action, screen: screen)
         }
+        // macOS 27 only gives the small picture while Mission Control is open: close it first,
+        // as clicking a window there normally does.
+        var wait: UInt64 = 0
+        if ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 {
+            displays.forEach { $0.window.orderOut(nil) }
+            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: "/System/Applications/Mission Control.app"),
+                                               configuration: NSWorkspace.OpenConfiguration())
+            wait = 1_000_000_000
+        }
         Task.detached(priority: .userInitiated) { [weak self] in
+            try? await Task.sleep(nanoseconds: wait)
             let image = await WindowShot.capture(window, canvas: canvas)
             MainLoop.run { self?.finish(with: image ?? onScreen, scale: d.scale, action: action, screen: screen) }
         }
