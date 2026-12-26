@@ -78,15 +78,16 @@ var cap: CaptureController?
     func click(_ x: CGFloat, _ y: CGFloat) async { await mouse(.mouseMoved, x, y); await mouse(.leftMouseDown, x, y); await mouse(.leftMouseUp, x, y) }
     func mission() async { let mc = Process(); mc.executableURL = URL(fileURLWithPath: "/usr/bin/open"); mc.arguments = ["-a", "Mission Control"]; try? mc.run(); mc.waitUntilExit(); await nap(2.5) }
     await open(2); cap?.cancel(); await nap(0.7)
+    let ex = NSScreen.screens[0].frame.width - 40, ey = H - 160
     func cases(_ l: String) async {
         for (name, x, y) in [("page window", CGFloat(720), CGFloat(120)), ("small window", 880, 300), ("photo", 210, 310)] {
             await open(2); NSPasteboard.general.clearContents(); await click(x, y); await nap(1.5)
             print("STATE", l, name, "-> clip", clip(), "overlay", cap != nil); cap?.cancel(); await nap(0.7)
         }
-        await open(2); NSPasteboard.general.clearContents(); await click(1400, 800); await nap(1.5)
+        await open(2); NSPasteboard.general.clearContents(); await click(ex, ey); await nap(1.5)
         print("STATE", l, "empty spot -> clip", clip(), "overlay", cap != nil); cap?.cancel(); await nap(0.7)
         await open(2); NSPasteboard.general.clearContents()
-        for n in 1...2 { for t in [CGEventType.leftMouseDown, .leftMouseUp] { let e = CGEvent(mouseEventSource: src, mouseType: t, mouseCursorPosition: CGPoint(x: 1400, y: 800), mouseButton: .left)!; e.setIntegerValueField(.mouseEventClickState, value: Int64(n)); e.post(tap: .cghidEventTap); await nap(0.05) } }
+        for n in 1...2 { for t in [CGEventType.leftMouseDown, .leftMouseUp] { let e = CGEvent(mouseEventSource: src, mouseType: t, mouseCursorPosition: CGPoint(x: ex, y: ey), mouseButton: .left)!; e.setIntegerValueField(.mouseEventClickState, value: Int64(n)); e.post(tap: .cghidEventTap); await nap(0.05) } }
         await nap(1); print("STATE", l, "double-click empty -> clip", clip()); cap?.cancel(); await nap(0.7)
         await mission(); await open(2)
         if let t = areas().first(where: { $0.window != nil && $0.frame.width > 300 }) {
@@ -108,7 +109,7 @@ var cap: CaptureController?
     }
     await nap(1)
     let before = CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDown)
-    await click(1400, 800); await nap(0.5)
+    await click(ex, ey); await nap(0.5)
     print("STATE presses counted for one click with tool:", CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDown) &- before)
     await cases("with-tool")
     exit(0)
