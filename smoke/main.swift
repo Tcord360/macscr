@@ -28,18 +28,9 @@ var cap: CaptureController?
     }
     print("STATE", l, "active", NSApp.isActive, "hw", NSEvent.modifierFlags.rawValue, s)
 }
-@MainActor func run() async {
-    AppDefaults.store = UserDefaults(suiteName: "smoke3")!
-    Settings.registerDefaults()
-    Settings.saveFolder = FileManager.default.temporaryDirectory
-    let hk = HotKeyManager()
-    hk.onTrigger = { MainLoop.run {
-        print("TRIGGER", cap != nil)
-        if let c = cap { c.cancel(); return }
-        let c = CaptureController(); cap = c; c.onFinish = { cap = nil; print("finished") }
-        c.start()
-    } }
-    print("STATE register", hk.register(.defaultCapture))
+// The windows to click live in a process of their own, like another app's.
+var keep: [NSWindow] = []
+@MainActor func showWindows() {
     let H = NSScreen.screens[0].frame.height
     print("STATE screen", NSScreen.screens[0].frame, NSScreen.screens[0].backingScaleFactor)
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("page"); try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -62,40 +53,63 @@ var cap: CaptureController?
     web.loadFileURL(dir.appendingPathComponent("i.html"), allowingReadAccessTo: dir)
     let w2 = NSWindow(contentRect: NSRect(x: 780, y: H - 400, width: 200, height: 160), styleMask: [.titled], backing: .buffered, defer: false)
     w2.title = "Small"; w2.orderFrontRegardless()
-    await nap(4)
+    keep = [w, w2]
+}
+
+@MainActor func run() async {
+    AppDefaults.store = UserDefaults(suiteName: "smoke3")!
+    Settings.registerDefaults()
+    Settings.saveFolder = FileManager.default.temporaryDirectory
+    let hk = HotKeyManager()
+    hk.onTrigger = { MainLoop.run {
+        if let c = cap { c.cancel(); return }
+        let c = CaptureController(); cap = c; c.onFinish = { cap = nil }
+        c.start()
+    } }
+    print("STATE register", hk.register(.defaultCapture))
+    let H = NSScreen.screens[0].frame.height, scale = NSScreen.screens[0].backingScaleFactor
+    print("STATE screen", NSScreen.screens[0].frame, scale)
+    let helper = Process(); helper.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]); helper.arguments = [out.path, "windows"]; try? helper.run()
+    await nap(6)
     func open(_ wait: Double) async {
         await key(55, true); await key(56, true); await key(1, true); await key(1, false); await key(55, false); await key(56, false)
         await nap(wait)
     }
-
-
-
     func areas() -> [SnapSuggestions.Area] {
         guard let c = cap, let s = Mirror(reflecting: c).children.first(where: { $0.label == "suggestions" })?.value as? [Int: [SnapSuggestions.Area]] else { return [] }
         return s[0] ?? []
     }
-    func clip() -> String { guard let d = NSPasteboard.general.data(forType: .png), let r = NSBitmapImageRep(data: d) else { return "none" }; return "\(r.pixelsWide)x\(r.pixelsHigh)" }
-    func click(_ x: CGFloat, _ y: CGFloat) async { await mouse(.mouseMoved, x, y); await mouse(.leftMouseDown, x, y); await mouse(.leftMouseUp, x, y) }
-    func mission() async { let mc = Process(); mc.executableURL = URL(fileURLWithPath: "/usr/bin/open"); mc.arguments = ["-a", "Mission Control"]; try? mc.run(); mc.waitUntilExit(); await nap(2.5) }
-    await open(2); cap?.cancel(); await nap(0.7)
-    let ex = NSScreen.screens[0].frame.width - 40, ey = H - 160
-    func cases(_ l: String) async {
-        for (name, x, y) in [("page window", CGFloat(720), CGFloat(120)), ("small window", 880, 300), ("photo", 210, 310)] {
-            await open(2); NSPasteboard.general.clearContents(); await click(x, y); await nap(1.5)
-            print("STATE", l, name, "-> clip", clip(), "overlay", cap != nil); cap?.cancel(); await nap(0.7)
+    func dump(_ l: String) {
+        for i in (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? [] {
+            let r = CGRect(dictionaryRepresentation: i[kCGWindowBounds as String] as! NSDictionary)!
+            print("STATE", l, "cg", i[kCGWindowNumber as String]!, i[kCGWindowOwnerName as String] ?? "", "layer", i[kCGWindowLayer as String]!, "a", i[kCGWindowAlpha as String]!, Int(r.minX), Int(r.minY), Int(r.width), Int(r.height))
         }
-        await open(2); NSPasteboard.general.clearContents(); await click(ex, ey); await nap(1.5)
-        print("STATE", l, "empty spot -> clip", clip(), "overlay", cap != nil); cap?.cancel(); await nap(0.7)
-        await open(2); NSPasteboard.general.clearContents()
-        for n in 1...2 { for t in [CGEventType.leftMouseDown, .leftMouseUp] { let e = CGEvent(mouseEventSource: src, mouseType: t, mouseCursorPosition: CGPoint(x: ex, y: ey), mouseButton: .left)!; e.setIntegerValueField(.mouseEventClickState, value: Int64(n)); e.post(tap: .cghidEventTap); await nap(0.05) } }
-        await nap(1); print("STATE", l, "double-click empty -> clip", clip()); cap?.cancel(); await nap(0.7)
-        await mission(); await open(2)
-        if let t = areas().first(where: { $0.window != nil && $0.frame.width > 300 }) {
-            NSPasteboard.general.clearContents(); await click(t.frame.midX, H - t.frame.midY); await nap(2)
-            print("STATE", l, "mission control thumbnail", Int(t.frame.width), Int(t.frame.height), "-> clip", clip())
-        } else { print("STATE", l, "mission control: no windows", areas().count) }
-        cap?.cancel(); await nap(1); if SnapSuggestions.windowsOnScreen().missionControl { await mission() }
     }
+    func clip() -> String { guard let d = NSPasteboard.general.data(forType: .png), let r = NSBitmapImageRep(data: d) else { return "none" }; return "\(r.pixelsWide)x\(r.pixelsHigh)" }
+    func expected(_ a: SnapSuggestions.Area?) -> String { a.map { "\(Int($0.frame.width * scale))x\(Int($0.frame.height * scale))" } ?? "none" }
+    func click(_ x: CGFloat, _ y: CGFloat) async { await mouse(.mouseMoved, x, y); await mouse(.leftMouseDown, x, y); await mouse(.leftMouseUp, x, y) }
+    func mission() async { let mc = Process(); mc.executableURL = URL(fileURLWithPath: "/usr/bin/open"); mc.arguments = ["-a", "Mission Control"]; try? mc.run(); mc.waitUntilExit(); await nap(3) }
+    await open(3); cap?.cancel(); await nap(0.7)
+    func cases(_ l: String) async {
+        for (name, x, y) in [("page window", CGFloat(720), CGFloat(120)), ("small window", 880, 300), ("photo", 210, 310), ("right edge", NSScreen.screens[0].frame.width - 40, H - 160)] {
+            await open(3)
+            let want = expected(SnapSuggestions.suggestion(at: NSPoint(x: x, y: H - y), in: areas()))
+            NSPasteboard.general.clearContents(); await click(x, y); await nap(1.5)
+            print("STATE", l, name, "click -> clip", clip(), "want", want, "overlay", cap != nil); cap?.cancel(); await nap(0.7)
+        }
+        await open(3); NSPasteboard.general.clearContents()
+        for n in 1...2 { for t in [CGEventType.leftMouseDown, .leftMouseUp] { let e = CGEvent(mouseEventSource: src, mouseType: t, mouseCursorPosition: CGPoint(x: NSScreen.screens[0].frame.width - 3, y: 200), mouseButton: .left)!; e.setIntegerValueField(.mouseEventClickState, value: Int64(n)); e.post(tap: .cghidEventTap); await nap(0.05) } }
+        await nap(1.5); print("STATE", l, "double-click at the edge -> clip", clip()); cap?.cancel(); await nap(0.7)
+        await mission(); dump(l + " mc"); await open(3)
+        print("STATE", l, "mc areas", areas().count, "windows", areas().filter { $0.window != nil }.count)
+        if let t = areas().filter({ $0.window != nil }).max(by: { $0.frame.width < $1.frame.width }) {
+            NSPasteboard.general.clearContents(); await click(t.frame.midX, H - t.frame.midY); await nap(3)
+            print("STATE", l, "mc thumbnail", Int(t.frame.width), Int(t.frame.height), "click -> clip", clip())
+        }
+        cap?.cancel(); await nap(1); if SnapSuggestions.windowsOnScreen().missionControl { await mission() }
+        await nap(1)
+    }
+    dump("normal")
     await cases("plain")
     // Like a window or trackpad tool: takes each click and passes a copy on.
     Thread.detachNewThread {
@@ -108,14 +122,12 @@ var cap: CaptureController?
         CGEvent.tapEnable(tap: tap, enable: true); CFRunLoopRun()
     }
     await nap(1)
-    let before = CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDown)
-    await click(ex, ey); await nap(0.5)
-    print("STATE presses counted for one click with tool:", CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDown) &- before)
     await cases("with-tool")
+    helper.terminate()
     exit(0)
 }
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
-DispatchQueue.main.async { Task { @MainActor in await run() } }
-DispatchQueue.main.asyncAfter(deadline: .now() + 100) { print("TIMEOUT"); exit(2) }
+DispatchQueue.main.async { Task { @MainActor in if CommandLine.arguments.count > 2 { showWindows() } else { await run() } } }
+DispatchQueue.main.asyncAfter(deadline: .now() + 400) { print("TIMEOUT"); exit(2) }
 app.run()

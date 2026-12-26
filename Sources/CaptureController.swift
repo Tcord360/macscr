@@ -278,8 +278,11 @@ final class CaptureController {
             (image: d.image, scale: d.scale, frame: d.frame,
              usable: NSScreen.screens.first { $0.frame == d.frame }?.visibleFrame ?? d.frame)
         }
+        // Our own windows are tucked away by now, so they would look empty.
+        let ours = Set(tucked.map { CGWindowID($0.window.windowNumber) })
+        let probe = windows.filter { !ours.contains($0.id) }.map { (id: $0.id, size: $0.frame.size) }
         Task.detached(priority: .userInitiated) { [weak self] in
-            let parts = await WindowShot.visibleParts(of: windows.map { (id: $0.id, size: $0.frame.size) })
+            let parts = await WindowShot.visibleParts(of: probe)
             let shown = SnapSuggestions.visible(windows, parts: parts, trim: !missionControl)
             for (i, d) in screens.enumerated() {
                 let found = missionControl
